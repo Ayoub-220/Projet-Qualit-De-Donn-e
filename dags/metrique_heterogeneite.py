@@ -3,10 +3,11 @@
 Question posée : les consommations NB_KW_Jour de Paris et d'Évry sont-elles
 dans la même unité ? Et la jointure rue -> IRIS est-elle sans ambiguïté ?
 
-Le DAG produit 8 mesures dans un seul CSV :
-  - par ville : conversion en nombre + valeurs atypiques (IQR)      -> 4 lignes
+Le DAG produit 7 mesures dans un seul CSV :
+  - par ville : conversion en nombre                                -> 2 lignes
   - granularité : rues sur plusieurs IRIS + compteurs touchés       -> 3 lignes
-  - rapport des médianes Paris / Évry, alerte au-dessus de 1000     -> 1 ligne
+  - rapport des médianes Paris / Évry (seuil 1000)                  -> 1 ligne
+  - même échelle Paris / Évry : booléen déduit du rapport           -> 1 ligne
 
 On MESURE seulement : les fichiers sources ne sont jamais modifiés.
 """
@@ -46,7 +47,7 @@ COLONNES_CSV = [
 # 1000 = facteur entre Wh et kWh. On l'applique au rapport des MÉDIANES des
 # deux villes, jamais à une consommation isolée.
 SEUIL_RATIO_MEDIANES = 1000.0
-VERSION_AUDIT = "heterogeneite_ratio_1000_sans_seuil_individuel_v2"  # Affichée dans les logs.
+VERSION_AUDIT = "heterogeneite_booleen_meme_echelle_v3"  # Affichée dans les logs.
 
 
 def chemin_source(table):
@@ -133,7 +134,7 @@ def ligne(mesure, dimension, table, total, erreurs, valeur=None, seuil=None):
     """Fabrique une ligne du CSV d'audit.
 
     Taux_Conformite_Pct = part des éléments SANS problème.
-    Ex. IQR Paris : 1 atypique sur 13 -> 92,31 %.
+    Ex. granularité Paris : 4 compteurs ambigus sur 13 -> 69,23 %.
     Pour le rapport des médianes : 1 test, en alerte -> 0 %. Le chiffre
     utile est alors Valeur_Observee (1590), à comparer à Seuil_Alerte (1000).
     """
@@ -149,7 +150,7 @@ def ligne(mesure, dimension, table, total, erreurs, valeur=None, seuil=None):
 
 
 def calculer_echelle(table):
-    """Étape 2 (par ville) : conversion en nombre, médiane et valeurs atypiques.
+    """Étape 2 (par ville) : conversion en nombre et médiane.
 
     Les valeurs manquantes sont exclues ici : elles relèvent de la complétude
     (Évry : 12 lignes, 5 vides -> 7 valeurs mesurées).
@@ -181,26 +182,16 @@ def calculer_echelle(table):
             F.sum(F.when(F.col("valide"), 1).otherwise(0)).alias("numeriques"),
         ).first()
         valeurs = df.filter("valide").select("kw")
+        mediane = None
         if (stats["numeriques"] or 0) > 0:
-            # Erreur relative 0.0 = quantiles exacts (pas d'approximation).
-            # Paris : Q1 = 13000,30 ; médiane = 14000,85 ; Q3 = 18000,53.
-            # Évry  : Q1 = 5,17     ; médiane = 8,81     ; Q3 = 19,67.
-            q1, mediane, q3 = valeurs.approxQuantile("kw", [0.25, 0.5, 0.75], 0.0)
-            iqr = q3 - q1
-            # Règle de Tukey : atypique si hors de [Q1 - 1,5×IQR ; Q3 + 1,5×IQR].
-            # Paris : 5000,15 < 5499,96 -> atypique. Évry : 548,49 > 41,41 -> atypique.
-            # Pas de calcul si IQR nul ou moins de 4 valeurs (pas de sens statistique).
-            outliers = (valeurs.filter((F.col("kw") < q1 - 1.5 * iqr)
-                                      | (F.col("kw") > q3 + 1.5 * iqr)).count()
-                        if iqr > 0 and stats["numeriques"] >= 4 else 0)
-        else:
-            mediane, outliers = None, 0
+            # Erreur relative 0.0 = médiane exacte (pas d'approximation).
+            # Paris : 14000,85 ; Évry : 8,81.
+            mediane = valeurs.approxQuantile("kw", [0.5], 0.0)[0]
         return {
             "table": table,
             "presents": int(stats["presents"] or 0),
             "conversions_invalides": int(stats["conversions_invalides"] or 0),
             "numeriques": int(stats["numeriques"] or 0),
-            "outliers": int(outliers),
             "mediane": mediane,  # Réutilisée à l'export pour le rapport Paris / Évry.
         }
     finally:
@@ -208,14 +199,11 @@ def calculer_echelle(table):
 
 
 def valider_echelle(table, task_id_calcul, **context):
-    """Étape 3 (par ville) : contrôle les comptes puis crée 2 lignes du CSV.
+    """Étape 3 (par ville) : contrôle les comptes puis crée la ligne du CSV.
 
-    - Echelle_Conversion_Numerique : valeurs non convertibles en nombre
-      (0 à Paris, 0 à Évry).
-    - Echelle_Valeurs_Atypiques_IQR : valeurs hors des bornes de Tukey
-      (1 sur 13 à Paris, 1 sur 7 à Évry).
-    L'IQR compare une ville à ELLE-MÊME : il ne peut pas voir que tout Paris
-    est 1000 fois plus grand. D'où le rapport des médianes à l'export.
+    Echelle_Conversion_Numerique : valeurs non convertibles en nombre
+    (0 à Paris, 0 à Évry). La comparaison des échelles se fait à l'export,
+    car elle demande les médianes des deux villes.
     """
     stat = context["ti"].xcom_pull(task_ids=task_id_calcul)
     if not isinstance(stat, dict) or stat.get("table") != table:
@@ -227,8 +215,6 @@ def valider_echelle(table, task_id_calcul, **context):
     return [
         ligne("Echelle_Conversion_Numerique", "Heterogeneite_Echelle", table,
               presentes, stat["conversions_invalides"]),
-        ligne("Echelle_Valeurs_Atypiques_IQR", "Heterogeneite_Echelle", table,
-              valides, stat["outliers"], seuil="Q1-1.5*IQR / Q3+1.5*IQR"),
     ]
 
 
@@ -266,7 +252,7 @@ def calculer_granularite():
                      .filter(F.length("rue") > 0)
                      .withColumn("ville", F.lit(ville)))
             # Toutes les lignes ayant une rue, même sans consommation
-            # (Évry : 12 lignes ici, contre 7 valeurs pour l'IQR).
+            # (Évry : 12 lignes ici, contre 7 valeurs numériques).
             total = conso.count()
             # Jointure interne = garde seulement les compteurs des rues ambiguës.
             impact = conso.join(ambigues, ["ville", "rue"], "inner").count()
@@ -300,7 +286,7 @@ def exporter_csv(**context):
     """
     print(f"Version du DAG exécutée : {VERSION_AUDIT}")
     ti = context["ti"]
-    # Récupère les lignes déjà prêtes (2 Paris, 2 Évry, 3 IRIS).
+    # Récupère les lignes déjà prêtes (1 Paris, 1 Évry, 3 IRIS).
     blocs = (
         "consommation_paris.valider_et_calculer_taux",
         "consommation_evry.valider_et_calculer_taux",
@@ -325,11 +311,17 @@ def exporter_csv(**context):
         # soit le sens. Ici 14000,85 / 8,81 = 1590 > 1000 -> alerte (Wh vs kWh probable).
         # Après division de Paris par 1000, on attend environ 1,6.
         ratio = max(abs(mp), abs(me)) / min(abs(mp), abs(me))
+        alerte = int(ratio > SEUIL_RATIO_MEDIANES)  # 1 = alerte, 0 = OK.
         lignes.append(ligne("Echelle_Ratio_Medianes_Paris_Evry", "Heterogeneite_Echelle",
-                            "Consommation_Paris;Consommation_Evry", 1,
-                            int(ratio > SEUIL_RATIO_MEDIANES),  # 1 = alerte, 0 = OK.
+                            "Consommation_Paris;Consommation_Evry", 1, alerte,
                             valeur=round(ratio, 4), seuil=SEUIL_RATIO_MEDIANES))
-        print(f"Ratio des médianes brutes Paris / Évry : {ratio:.2f} ")
+        # RÉSULTAT DE L'AUDIT : un booléen. False = les deux villes ne sont pas
+        # à la même échelle. On ne compte pas les valeurs aberrantes : une
+        # erreur d'unité touche toute la ville, pas quelques lignes.
+        lignes.append(ligne("Echelle_Meme_Echelle_Paris_Evry", "Heterogeneite_Echelle",
+                            "Consommation_Paris;Consommation_Evry", 1, alerte,
+                            valeur=not alerte, seuil="rapport des médianes <= 1000"))
+        print(f"Ratio des médianes brutes Paris / Évry : {ratio:.2f} ; même échelle : {not alerte}")
     else:
         print("Ratio des médianes non calculable : médiane nulle ou absente")
 
@@ -372,7 +364,7 @@ with DAG(
     max_active_runs=1,
     max_active_tasks=2,
     tags=["datascale", "heterogeneite", "granularite"],
-    description="Conversion, IQR, ratio des médianes (seuil 1000) et granularité IRIS",
+    description="Conversion, même échelle Paris/Évry (rapport des médianes, seuil 1000) et granularité IRIS",
 ) as dag:
     fins = []
     for table, groupe in (("Consommation_Paris", "consommation_paris"),

@@ -17,16 +17,22 @@ AUDITS = {
     "completude": ("audit_completude.csv", "metrique_completude"),
     "heterogeneite": ("audit_heterogeneite.csv", "mesure_heterogeneite_granularite"),
     "doublons": ("audit_doublons.csv", "metrique_doublons_semantiques"),
+    "coherence": ("audit_coherence.csv", "mesure_coherence"),
 }
+# Bilans avant/après écrits par les DAG amelioration_* (un fichier par dimension).
+BILANS = RESULTATS / "amelioration"
 
 LIBELLES_MESURES = {
     "Conformite_Code_Postal": "Code postal",
     "Conformite_Referentiel_CSP_Brute": "CSP brute",
     "Conformite_Referentiel_CSP_Normalisee": "CSP après correspondance",
     "Echelle_Conversion_Numerique": "Conversion en nombre",
-    "Echelle_Valeurs_Atypiques_IQR": "Valeurs non atypiques (IQR)",
     "Granularite_Rues_Multi_IRIS": "Rues à un seul IRIS",
     "Granularite_Consommations_IRIS_Ambigu": "Compteurs à IRIS non ambigu",
+    "Coherence_Salaire_Min_Moyen_Max": "Salaire min ≤ moyen ≤ max",
+    "Coherence_Adresse_Personne_Compteur": "Adresse liée à un compteur",
+    "Coherence_Rue_Compteur_IRIS": "Rue présente dans IRIS",
+    "Coherence_CSP_Identite_Paris_Evry": "Même CSP à Paris et à Évry",
 }
 LIBELLES_TABLES = {
     "Consommation_Paris": "Paris",
@@ -34,7 +40,11 @@ LIBELLES_TABLES = {
     "Population_Paris": "Paris",
     "Population_Evry": "Évry",
     "IRIS": "Référentiel",
+    "CSP": "Référentiel",
+    "Population_Paris;Population_Evry": "Paris et Évry",
 }
+# Lignes de l'hétérogénéité affichées dans la tuile, pas dans le graphique.
+MESURES_ECHELLE = ("Echelle_Ratio_Medianes_Paris_Evry", "Echelle_Meme_Echelle_Paris_Evry")
 
 ETAT_ATTEINT = "100 %"
 ETAT_SOUS = "Moins de 100 %"
@@ -145,10 +155,19 @@ def tuile_taux(colonne, titre, lignes):
           f"{pluriel(sous, 'mesure')} sur {len(lignes)} sous 100 %")
 
 
-def ligne_ratio(df):
-    """Ligne du rapport des medianes, absente si une mediane n'est pas calculable."""
-    lignes = df[df["Nom_Mesure"].str.contains("Ratio", na=False)]
+def ligne_mesure(df, nom):
+    """Ligne d'une mesure, absente si une mediane n'est pas calculable."""
+    lignes = df[df["Nom_Mesure"] == nom]
     return lignes.iloc[0] if len(lignes) else None
+
+
+def charger_bilans():
+    """Concatene les bilans avant/apres des DAG d'amelioration deja lances."""
+    fichiers = sorted(BILANS.glob("bilan_*.csv")) if BILANS.is_dir() else []
+    if not fichiers:
+        return None
+    return pd.concat([pd.read_csv(f, encoding="utf-8-sig", dtype=str) for f in fichiers],
+                     ignore_index=True).fillna("")
 
 
 def afficher():
@@ -167,21 +186,28 @@ def afficher():
     completude = lignes_completude(audits["completude"]) if "completude" in audits else None
     heterogeneite = audits.get("heterogeneite")
     doublons = audits.get("doublons")
-    ratio = ligne_ratio(heterogeneite) if heterogeneite is not None else None
+    coherence = lignes_conformite(audits["coherence"]) if "coherence" in audits else None
+    ratio = meme = None
+    if heterogeneite is not None:
+        ratio = ligne_mesure(heterogeneite, "Echelle_Ratio_Medianes_Paris_Evry")
+        meme = ligne_mesure(heterogeneite, "Echelle_Meme_Echelle_Paris_Evry")
 
-    tuiles = st.columns(4)
+    tuiles = st.columns(5)
     if conformite is not None:
         tuile_taux(tuiles[0], "Conformité", conformite)
     if completude is not None:
         tuile_taux(tuiles[1], "Complétude", completude)
-    if ratio is not None:
-        alerte = int(ratio["Nb_Erreurs"]) > 0
-        tuile(tuiles[2], "Rapport d'échelle Paris / Évry", nombre(ratio["Valeur_Observee"], 0), not alerte,
-              f"{'Alerte : au-dessus' if alerte else 'En dessous'} du seuil de {nombre(ratio['Seuil_Alerte'], 0)}")
+    if meme is not None:
+        ok = str(meme["Valeur_Observee"]).strip().lower() == "true"
+        detail = (f"Rapport des médianes : {nombre(ratio['Valeur_Observee'], 0)} "
+                  f"{'≤' if ok else '>'} {nombre(ratio['Seuil_Alerte'], 0)}") if ratio is not None else ""
+        tuile(tuiles[2], "Même échelle Paris / Évry", "Oui" if ok else "Non", ok, detail)
     if doublons is not None:
         nb = int(doublons["nb_doublons_detectes"].sum())
         tuile(tuiles[3], "Doublons sémantiques", nombre(nb, 0), nb == 0,
               f"Sur {nombre(doublons['nb_paires_testees'].sum(), 0)} paires testées")
+    if coherence is not None:
+        tuile_taux(tuiles[4], "Cohérence", coherence)
 
     gauche, droite = st.columns(2)
     if conformite is not None:
@@ -197,10 +223,10 @@ def afficher():
     if heterogeneite is not None:
         with gauche:
             st.subheader("Hétérogénéité et granularité")
-            taux = heterogeneite[~heterogeneite["Nom_Mesure"].str.contains("Ratio", na=False)]
+            taux = heterogeneite[~heterogeneite["Nom_Mesure"].isin(MESURES_ECHELLE)]
             st.altair_chart(graphique_taux(lignes_conformite(taux)), theme=None, width="stretch")
-            st.caption("Le rapport des médianes figure dans la tuile du haut : "
-                       "un pourcentage n'aurait pas de sens pour cette mesure.")
+            st.caption("La comparaison des échelles figure dans la tuile du haut : "
+                       "c'est un oui ou non, pas un pourcentage.")
     if doublons is not None:
         with droite:
             st.subheader("Doublons sémantiques")
@@ -215,6 +241,23 @@ def afficher():
             st.dataframe(vue, hide_index=True, width="stretch")
             st.caption(f"Seuil de similarité : {nombre(doublons['seuil_similarite'].iloc[0])}. "
                        "Les paires entre Paris et Évry ne sont pas comparées.")
+
+    bilans = charger_bilans()
+    gauche, droite = st.columns(2)
+    if coherence is not None:
+        with gauche:
+            st.subheader("Cohérence")
+            st.altair_chart(graphique_taux(coherence), theme=None, width="stretch")
+    with droite:
+        st.subheader("Améliorations : avant / après")
+        if bilans is None:
+            st.info("Aucun bilan : lancez les DAG `amelioration_*` pour les produire.")
+        else:
+            # Hauteur ajustée au nombre de lignes : tout le bilan visible, sans défilement.
+            st.dataframe(bilans.rename(columns={"Apres": "Après"}), hide_index=True, width="stretch",
+                         height=35 * (len(bilans) + 1) + 3)
+            st.caption("Les améliorations travaillent sur une copie des sources (`dags/data/ameliore/`) ; "
+                       "les audits ci-dessus mesurent toujours les sources d'origine.")
 
     with st.expander("Données détaillées"):
         for cle, df in audits.items():
