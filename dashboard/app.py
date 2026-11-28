@@ -12,6 +12,9 @@ import streamlit as st
 
 RACINE = Path(__file__).resolve().parent.parent
 RESULTATS = RACINE / "dags" / "data" / "output" / "audit_results"
+# Ré-audit des copies améliorées (DAG d'audit lancés avec {"donnees": "ameliorees"}).
+RESULTATS_AMELIOREES = RACINE / "dags" / "data" / "output" / "audit_results_ameliorees"
+VUES = {"Sources d'origine": RESULTATS, "Après amélioration": RESULTATS_AMELIOREES}
 AUDITS = {
     "conformite": ("audit_conformite.csv", "mesure_conformite"),
     "completude": ("audit_completude.csv", "metrique_completude"),
@@ -55,18 +58,21 @@ GRILLE = "#e1e0d9"
 AXE = "#c3c2b7"
 
 
-def trouver_audit(nom_fichier, dossier):
-    """Priorite au CSV produit par le DAG, sinon a une copie a la racine du projet."""
-    for chemin in (RESULTATS / dossier / nom_fichier, RACINE / nom_fichier):
+def trouver_audit(nom_fichier, dossier, racine):
+    """Priorite au CSV produit par le DAG ; pour les sources, sinon une copie a la racine du projet."""
+    candidats = [racine / dossier / nom_fichier]
+    if racine == RESULTATS:
+        candidats.append(RACINE / nom_fichier)
+    for chemin in candidats:
         if chemin.is_file():
             return chemin
     return None
 
 
-def charger_audits():
+def charger_audits(racine):
     donnees, sources, absents = {}, [], []
     for cle, (nom_fichier, dag) in AUDITS.items():
-        chemin = trouver_audit(nom_fichier, cle)
+        chemin = trouver_audit(nom_fichier, cle, racine)
         if chemin is None:
             absents.append((nom_fichier, dag))
             continue
@@ -173,12 +179,17 @@ def charger_bilans():
 def afficher():
     st.set_page_config(page_title="Qualité des données", layout="wide")
     st.title("Qualité des données")
-    st.write("Consommation électrique et population de Paris et d'Évry-Courcouronnes. "
-             "Mesures sur les **données brutes**, avant les corrections prévues dans le README.")
+    vue = st.radio("Données auditées", list(VUES), horizontal=True)
+    ameliorees = VUES[vue] == RESULTATS_AMELIOREES
+    st.write("Consommation électrique et population de Paris et d'Évry-Courcouronnes. " + (
+        "Ré-audit des **données améliorées** (copies de `dags/data/ameliore/`)."
+        if ameliorees else "Audit des **sources d'origine**, avant amélioration."))
 
-    audits, sources, absents = charger_audits()
+    audits, sources, absents = charger_audits(VUES[vue])
     for nom_fichier, dag in absents:
-        st.warning(f"`{nom_fichier}` est introuvable. Lancez le DAG `{dag}` pour le produire.")
+        conseil = (f"Lancez `pipeline_qualite`, ou le DAG `{dag}` avec la configuration "
+                   '`{"donnees": "ameliorees"}`.' if ameliorees else f"Lancez le DAG `{dag}`.")
+        st.warning(f"`{nom_fichier}` est introuvable. {conseil}")
     if not audits:
         st.stop()
 
@@ -256,8 +267,9 @@ def afficher():
             # Hauteur ajustée au nombre de lignes : tout le bilan visible, sans défilement.
             st.dataframe(bilans.rename(columns={"Apres": "Après"}), hide_index=True, width="stretch",
                          height=35 * (len(bilans) + 1) + 3)
-            st.caption("Les améliorations travaillent sur une copie des sources (`dags/data/ameliore/`) ; "
-                       "les audits ci-dessus mesurent toujours les sources d'origine.")
+            st.caption("Bilans écrits par les DAG `amelioration_*`, qui travaillent sur une copie des "
+                       "sources (`dags/data/ameliore/`). Choisissez « Après amélioration » en haut "
+                       "pour voir le ré-audit complet de ces copies.")
 
     with st.expander("Données détaillées"):
         for cle, df in audits.items():
