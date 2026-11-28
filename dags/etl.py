@@ -31,6 +31,9 @@ FICHIERS = {
     "pop_evry": ("Population_Evry.csv", "S2_Population.csv"),
     "iris": ("IRIS.csv", "S4_IRIS.csv"),
     "csp": ("CSP.csv", "S3_CSP.csv"),
+    # Referentiel du projet : libelles de CSP de Paris -> codes (partage avec la coherence
+    # et l'amelioration de la conformite).
+    "correspondance": ("Correspondance_CSP.csv",),
 }
 COLONNES = {
     "conso_paris": ("ID_Adr", "N", "Nom_Rue", "Code_Postal", "NB_KW_Jour"),
@@ -39,11 +42,12 @@ COLONNES = {
     "pop_evry": ("ID_Personne", "Adresse", "CSP"),
     "iris": ("ID_Rue", "ID_Ville", "ID_IRIS"),
     "csp": ("ID_CSP", "Salair_Moyen"),
+    "correspondance": ("Libelle", "ID_CSP"),
 }
 SOURCES = {
     "paris": ("conso_paris", "iris"),
     "evry": ("conso_evry", "iris"),
-    "csp": ("pop_paris", "conso_paris", "pop_evry", "conso_evry", "csp"),
+    "csp": ("correspondance", "pop_paris", "conso_paris", "pop_evry", "conso_evry", "csp"),
 }
 CIBLES = {
     "paris": "Consommation_IRIS_Paris.csv",
@@ -57,6 +61,7 @@ VUES = {
     "pop_evry": "Population_Evry",
     "iris": "IRIS",
     "csp": "CSP",
+    "correspondance": "Correspondance_CSP",
 }
 
 
@@ -90,6 +95,7 @@ PREPARATIONS = {
     "csp": """
         SELECT ID_CSP, CAST(REPLACE(Salair_Moyen, ',', '.') AS DOUBLE) AS Salair_Moyen
         FROM CSP_Brut""",
+    "correspondance": "SELECT TRIM(Libelle) AS Libelle, TRIM(ID_CSP) AS ID_CSP FROM Correspondance_CSP_Brut",
 }
 
 # Couche 3 : pretraitements, memes regles que la section Pretraitements du README.
@@ -102,19 +108,10 @@ PRETRAITEMENTS = {
                NB_KW_Jour / 1000 AS NB_KW_Jour,
                Rue_Cle
         FROM Consommation_Paris"""],
-    # Les CSP de Paris sont des libelles : on les traduit en codes du referentiel.
-    # Les libelles sans code (Etudiant, Retraitee) sont ecartes par la jointure interne.
+    # Les CSP de Paris sont des libelles : on les traduit en codes du referentiel
+    # avec Correspondance_CSP.csv. Les libelles sans code (Etudiant, Retraitee) sont
+    # ecartes par la jointure interne.
     "pop_paris": ["""
-        CREATE OR REPLACE TEMP VIEW Correspondance_CSP AS
-        SELECT * FROM VALUES
-            ('Agriculteur', '1'),
-            ('Commerçant / Artisan', '2'),
-            ('Cadre', '3'),
-            ('cadres et professions intellectuelles supérieures', '3'),
-            ('Professions intermédiaires', '4'),
-            ('Employé', '5'),
-            ('Ouvrier', '6')
-        AS t(Libelle, ID_CSP)""", """
         CREATE OR REPLACE TEMP VIEW Population_Paris_Prep AS
         SELECT p.ID_Personne, p.Adresse, t.ID_CSP AS CSP, p.Adresse_Cle
         FROM Population_Paris p
