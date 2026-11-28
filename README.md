@@ -2,7 +2,7 @@
 
 **Projet M2 DataScale** : consommation électrique et population de Paris et d'Évry-Courcouronnes.
 
-Ce projet alimente trois tables cibles à partir de six sources, mesure la qualité de ces données selon cinq dimensions (conformité, hétérogénéité, complétude, doublons et cohérence), puis définit un processus d'amélioration pour chacune. Quatre de ces processus sont mis en œuvre par un DAG d'amélioration ; celui de la cohérence est seulement défini.
+Ce projet alimente trois tables cibles à partir de six sources, mesure la qualité de ces données selon cinq dimensions (conformité, hétérogénéité, complétude, doublons et cohérence), puis définit un processus d'amélioration pour chacune. Chacun est mis en œuvre par un DAG d'amélioration, qui corrige ou estime les valeurs quand c'est possible ; seules les corrections qui demandent une information absente des données restent signalées.
 
 Le mapping commence par des **prétraitements**, pour que les tables cibles soient justes : conversion de l'unité de Paris, traduction des CSP de Paris en codes et harmonisation de l'écriture des IRIS. Les requêtes supposent que `NB_KW_Jour` et `Salair_Moyen` sont numériques. La fonction `UNACCENT` nécessite l'extension PostgreSQL du même nom.
 
@@ -78,7 +78,7 @@ FROM IRIS;
 Certains problèmes ne sont pas corrigés, faute d'information fiable :
 
 - `Etudiant` et `Retraitée` n'ont pas de code dans `CSP` : ces 2 personnes de Paris sont écartées par la jointure.
-- Les consommations et adresses manquantes ne sont pas inventées : `AVG` ignore les valeurs manquantes, et un IRIS sans aucune consommation connue garde une moyenne vide.
+- Les consommations et adresses manquantes ne sont pas estimées par l'ETL : `AVG` ignore les valeurs manquantes, et un IRIS sans aucune consommation connue garde une moyenne vide. Les estimations sont faites à part, par `amelioration_completude`.
 - La consommation de 548,49 kWh par jour (rue Pierre et Marie Curie, Évry), 62 fois la médiane de la ville, est conservée : rien ne prouve qu'elle soit fausse.
 - Les codes postaux invalides n'interviennent dans aucune jointure : ils sont sans effet sur les tables cibles.
 
@@ -218,7 +218,7 @@ Les objectifs sont des propositions.
 | Complétude de `ID_Adr` | 100 % | 100 % | 100 % |
 | Complétude de `Salair_Moyen` (table `CSP`, commune aux deux villes) | 83,33 % | 83,33 % | Valeur manquante demandée à la source |
 | Doublons dans une même table | 0 | 0 | 0 |
-| Identités présentes dans les deux villes | 6 | 6 | Chaque cas examiné |
+| Identités en double entre Paris et Évry (population réunie) | 6 | 6 | 0 |
 | Cohérence des salaires (min ≤ moyen ≤ max, table `CSP`) | 100 % | 100 % | 100 % |
 | Adresses de personnes liées à un compteur | 100 % | 87,5 % | 100 % |
 | Compteurs dont la rue figure dans `IRIS` | 100 % | 66,67 % | 100 % |
@@ -235,7 +235,7 @@ Chaque mesure suit le même cycle :
 5. **Prévenir** le retour de l'erreur par un contrôle en entrée du pipeline.
 6. **Mesurer à nouveau** : relancer les audits sur les données améliorées (ré-audit), et comparer au premier audit. Chaque DAG d'amélioration écrit aussi son propre bilan avant/après.
 
-Une valeur n'est corrigée automatiquement que si la règle ne laisse aucun doute. Dans les autres cas, elle est signalée pour validation par le responsable des données.
+Une valeur est corrigée automatiquement quand la règle ne laisse aucun doute, et estimée quand une estimation fiable existe. Une valeur estimée est toujours marquée comme telle et reste à confirmer par la source. Dans les autres cas, elle est signalée pour validation par le responsable des données.
 
 ### 1. Conformité à un format, une codification
 
@@ -259,9 +259,14 @@ Une valeur n'est corrigée automatiquement que si la règle ne laisse aucun dout
 
 **Comment nous allons améliorer**
 
-1. **Codes postaux :** remplacer la valeur invalide par le code déjà utilisé pour la même rue et la même ville. Par exemple, `750050` (rue Broca) devient `75005`. Sans code de référence fiable, la ligne est signalée : c'est le cas de `91000a` (rue Pablo Picasso), seule ligne de sa rue.
+1. **Codes postaux :** corriger toute valeur qui n'a pas exactement 5 chiffres, dans cet ordre :
+    1. ses chiffres, s'ils forment un code déjà utilisé dans la table. Cela couvre toutes les fautes de frappe : lettre en trop (`91000a` devient `91000`), chiffre en trop (`750050` devient `75005`, `9100000` et `910000` deviennent `91000`), espace ou ponctuation ;
+    2. sinon le code unique de la même rue ;
+    3. sinon le code unique de la ville.
+
+   Sans référence fiable, la valeur est signalée.
 2. **CSP de Paris :** traduire les libellés en codes avec la table `Correspondance_CSP` (`dags/data/Correspondance_CSP.csv`). L'ETL applique la même traduction dans ses prétraitements (voir la section Prétraitements).
-3. **Libellés sans code :** `Etudiant` et `Retraitée` n'ont aucune catégorie dans le référentiel. Avec la table de correspondance, le taux de Paris passe donc à 83,33 %. Ces libellés restent signalés tant qu'il n'est pas décidé de les exclure ou d'étendre le référentiel, ce qui est nécessaire pour atteindre 100 %.
+3. **Libellés sans code :** `Etudiant` et `Retraitée` n'ont aucune catégorie dans le référentiel, qui ne couvre que les actifs (codes 1 à 6). On l'étend avec les codes de la nomenclature INSEE : 7 (Retraités) et 8 (Autres personnes sans activité professionnelle, dont les étudiants). Leur salaire vaut « Non applicable » : ces personnes n'ont pas de salaire professionnel, ce n'est pas une valeur manquante.
 4. **Prévention :** refuser à l'entrée tout code postal qui ne compte pas 5 chiffres et toute CSP absente du référentiel.
 
 **Mise en œuvre :** le DAG `amelioration_conformite` applique les points 1 à 3 et liste les valeurs à valider dans `signalements_conformite.csv`.
@@ -269,8 +274,8 @@ Une valeur n'est corrigée automatiquement que si la règle ne laisse aucun dout
 | Mesure | Avant | Après |
 |---|---|---|
 | Conformité de `Code_Postal`, Paris | 92,31 % | 100 % |
-| Conformité de `Code_Postal`, Évry | 75 % | 91,67 % (`91000a` signalé) |
-| Conformité de `CSP`, Paris | 0 % | 83,33 % (`Etudiant` et `Retraitée` signalés) |
+| Conformité de `Code_Postal`, Évry | 75 % | 100 % |
+| Conformité de `CSP`, Paris | 0 % | 100 % |
 
 ### 2. Hétérogénéité des échelles
 
@@ -291,11 +296,11 @@ Le DAG `mesure_heterogeneite_granularite` vérifie aussi que chaque valeur rense
 **Comment nous allons améliorer**
 
 1. **Détection :** comparer les médianes des deux villes et signaler tout rapport supérieur à 1 000.
-2. **Harmonisation :** diviser les valeurs de Paris par 1 000, en gardant la valeur d'origine. L'ETL applique la même conversion dans ses prétraitements.
+2. **Harmonisation :** diviser les valeurs de Paris par 1 000, seulement si les deux villes ne sont pas à la même échelle. L'ETL applique la même conversion dans ses prétraitements.
 3. **Prévention :** ajouter l'unité attendue à la description de chaque source et bloquer le chargement si les deux villes ne sont pas à la même échelle.
 4. **Contrôle :** sur les données corrigées, le rapport des médianes vaut 1,59 et les deux villes sont à la même échelle. `Consommation_CSP` ne mélange plus deux unités. L'audit, lui, mesure toujours la source brute et reste à « Non » tant que le fournisseur n'a pas corrigé l'unité.
 
-**Mise en œuvre :** le DAG `amelioration_heterogeneite` divise `NB_KW_Jour` de Paris par 1 000 et garde la valeur d'origine dans `NB_KW_Jour_Origine`.
+**Mise en œuvre :** le DAG `amelioration_heterogeneite` divise `NB_KW_Jour` de Paris par 1 000 dans la copie corrigée, et trace chaque valeur d'origine dans le journal.
 
 | Mesure | Avant | Après |
 |---|---|---|
@@ -344,12 +349,29 @@ Cette amélioration n'est pas mise en œuvre : les plages de numéros doivent ve
 **Comment nous allons améliorer**
 
 1. **Source :** transmettre la liste des lignes incomplètes au fournisseur des données, car c'est le seul moyen de retrouver les vraies valeurs.
-2. **Consommations manquantes :** les laisser à `NULL`, sans les remplacer par 0, ce qui ferait baisser artificiellement les moyennes. Une estimation par la médiane de la rue ou de l'IRIS ne serait utilisée qu'avec validation, et serait marquée comme estimée.
-3. **Adresses manquantes :** ne pas les deviner. Les personnes concernées sont exclues de la jointure et comptées à part.
-4. **Transparence :** indiquer avec chaque moyenne le nombre de valeurs utilisées et le nombre de valeurs exclues.
-5. **Prévention :** déclencher une alerte si le taux de complétude d'un attribut clé passe sous 80 %.
+2. **Consommations manquantes :** les estimer par la médiane des compteurs de la même rue, à défaut du même IRIS, à défaut de la ville, et jamais par 0, qui ferait baisser artificiellement les moyennes. La médiane plutôt que la moyenne : elle n'est pas tirée par une valeur extrême comme 548,49 à Évry. Chaque estimation est marquée, avec sa méthode.
+3. **Salaires manquants :** estimer `Salair_Moyen` à partir de `Salaire_Min` et `Salaire_Max`, qui sont connus. Pour les autres CSP, le salaire moyen vaut environ 0,91 fois le milieu de l'intervalle : on applique ce rapport médian au milieu de l'intervalle de la CSP concernée.
+4. **Adresses manquantes :** ne pas les deviner, car une adresse ne s'estime pas. Les personnes concernées sont exclues de la jointure et comptées à part.
+5. **Transparence :** indiquer pour chaque moyenne le nombre de valeurs mesurées, estimées et manquantes.
+6. **Prévention :** déclencher une alerte si le taux de complétude d'un attribut clé passe sous 80 %.
 
-**Mise en œuvre :** le DAG `amelioration_completude` ne modifie aucune valeur. Il écrit `a_transmettre_completude.csv` (10 valeurs à demander à la source) et `transparence_moyennes_iris.csv` (compteurs utilisés et exclus pour chaque moyenne par IRIS). Son bilan compare chaque taux au seuil de 80 % : `NB_KW_Jour` (58,33 %) et `Adresse` (66,67 %) à Évry sont en alerte. Les taux ne monteront qu'avec les valeurs transmises par la source.
+**Mise en œuvre :** le DAG `amelioration_completude` applique les points 2 à 6 dans les copies corrigées. La valeur estimée remplace le vide, et le journal garde la méthode de chaque estimation.
+
+| Valeur manquante | Estimation |
+|---|---|
+| Allée Pablo Neruda (Évry) | 19,67 : médiane du même IRIS (Pyramides Centre) |
+| Place George Washington (Évry) | 8,81 : médiane de la ville, seule rue de son IRIS |
+| Rue Voltaire n° 2 et n° 8 (Évry) | 5,17 : médiane de la rue |
+| Square Gutenberg n° 4 (Évry) | 7,44 : médiane de la rue |
+| `Salair_Moyen` de la CSP 6 | 24 039 : milieu de 16 830 et 36 060, multiplié par 0,909 |
+
+| Mesure | Avant | Après |
+|---|---|---|
+| Complétude de `NB_KW_Jour`, Évry | 58,33 % | 100 % |
+| Complétude de `Salair_Moyen` | 83,33 % | 100 % |
+| Complétude de `Adresse`, Évry | 66,67 % | 66,67 % (non estimable, en alerte ; 72,73 % après fusion des doublons) |
+
+Le DAG écrit aussi `a_transmettre_completude.csv`, qui liste les 6 valeurs estimées à faire confirmer et les 4 adresses à demander à la source, et `transparence_moyennes_iris.csv`, qui donne pour chaque IRIS le nombre de compteurs mesurés, estimés et manquants.
 
 ### 4. Détection et élimination des doublons sémantiques
 
@@ -370,24 +392,24 @@ Cette amélioration n'est pas mise en œuvre : les plages de numéros doivent ve
 - Le contrôle compare les valeurs telles quelles, sans normalisation : une différence de casse ou d'accent compte donc comme une erreur de frappe. Les rues ne sont comparées qu'à code postal identique (28 paires à Évry, aucune à Paris) et les identités qu'à adresse strictement identique (1 paire à Évry, aucune à Paris, où les adresses sont écrites différemment). Le résultat reste le même en comparant toutes les paires de chaque table.
 - Six identités figurent à la fois dans `Population_Paris` et `Population_Evry` : Bernard Sophie, Dubois Karim, Dupont Julien, Lefèvre Amélie, Martin Claire et Moreau Thomas. Leurs CSP concordent une fois les libellés de Paris convertis. Cinq ont des adresses différentes, et celle de Martin Claire est absente à Évry : la comparaison est donc impossible pour cette personne.
 
-Il peut s'agir de doublons, d'homonymes ou de personnes ayant déménagé. Le contrôle actuel ne compare pas les deux villes et ne peut donc pas les repérer.
+Il peut s'agir de doublons, d'homonymes ou de personnes ayant déménagé. L'audit les mesure en comparant toutes les personnes de Paris et d'Évry réunies, sans exiger la même adresse : 6 identités en double sur 276 paires.
 
 **Comment nous allons améliorer**
 
 1. **Comparaison :** normaliser les valeurs (casse, accents, abréviations de voies), puis étendre le contrôle aux paires entre les deux tables, sans exiger une adresse identique, en gardant le seuil de 0,85.
 2. **Qualification :** classer chaque paire à l'aide des attributs disponibles : similarité du nom, CSP et adresse.
-3. **Décision :** faire valider chaque paire. Un même nom ne suffit pas à fusionner deux personnes.
+3. **Décision :** confirmer une paire seulement si le nom est identique et la CSP la même ; les autres paires restent à valider par une personne.
 4. **Élimination :** pour un doublon confirmé, garder un seul enregistrement de référence et conserver le lien vers les identifiants d'origine.
 5. **Prévention :** rejouer ce contrôle à chaque nouveau chargement, et ajouter un identifiant de personne commun aux deux sources si c'est possible.
 
-**Mise en œuvre :** le DAG `amelioration_doublons` applique les points 1 à 4, sans aucune fusion automatique.
+**Mise en œuvre :** le DAG `amelioration_doublons` applique les points 1 à 4.
 
 1. Il détecte les paires après normalisation, entre Paris et Évry, et les écrit dans `paires_a_valider_doublons.csv` : 6 paires, les six identités présentes dans les deux villes, toutes avec la même CSP. Les rues, même normalisées, ne donnent aucune paire.
-2. La validation est humaine : on remplit la colonne `Decision` (`Confirme`, `Rejete` ou `À valider`) et, en cas de valeurs contradictoires, la colonne `Reference` (le tuple à privilégier, par exemple `Population_Paris|5`), puis on relance le DAG. Une décision n'est conservée que si les données de la paire n'ont pas changé.
-3. Les paires confirmées sont réconciliées dans `Population_dedoublonnee.csv` : un seul tuple par personne, qui garde les valeurs les plus complètes et la liste des identifiants d'origine. Un groupe dont une valeur est en conflit sans référence est bloqué, pas fusionné.
+2. **Validation automatique :** une paire au nom identique (similarité 1,0) et à la même CSP est confirmée. Les données ne contiennent aucune date, donc rien ne dit quelle adresse est la plus récente : la référence est le tuple le plus complet et, à égalité, celui d'Évry, par un choix arbitraire assumé. Une décision humaine reste possible : on remplit la colonne `Decision` (`Confirme`, `Rejete` ou `À valider`) et, en cas de valeurs contradictoires, la colonne `Reference` (par exemple `Population_Paris|5`), puis on relance le DAG. Elle remplace la décision automatique tant que les données de la paire n'ont pas changé.
+3. Les paires confirmées sont réconciliées dans les copies de `Population_Paris` et `Population_Evry`, qui gardent le schéma des sources : seul le tuple de référence est conservé, complété des valeurs les plus complètes ; l'autre est retiré. Un groupe dont une valeur est en conflit sans référence est bloqué, pas fusionné.
 4. Chaque fusion ou blocage est tracé dans `journal_reconciliation.csv`.
 
-Sans décision, les 24 personnes restent 24. Par exemple, en confirmant Martin Claire (adresse absente à Évry) et Bernard Sophie (référence : Paris), la population passe à 22 ; Dubois Karim, confirmé sans référence alors que ses adresses diffèrent, reste bloqué.
+Les 6 paires sont confirmées automatiquement. Martin Claire est gardée à Paris (seule fiche avec une adresse) ; les 5 autres à Évry. La population passe de 24 à 18 personnes (7 à Paris, 11 à Évry), et le ré-audit ne trouve plus aucune identité en double entre Paris et Évry (0 sur 153 paires).
 
 ### 5. Cohérence des données
 
@@ -418,39 +440,57 @@ Les adresses sont comparées comme dans l'ETL, sans tenir compte de la casse, de
 
 **Comment nous allons améliorer**
 
-1. **Adresses :** faire confirmer par la source si `2bis` désigne le compteur du n° 2 ou un compteur manquant, sans rapprocher les deux automatiquement.
+1. **Adresses :** quand une adresse ne correspond à aucun compteur, mais qu'elle y correspond une fois le suffixe du numéro retiré, la ramener au numéro du compteur : `bis`, `ter` et `quater` désignent le même immeuble. `2bis rue Voltaire` devient `2 rue Voltaire`.
 2. **Référentiel IRIS :** compléter `IRIS` avec les rues Voltaire et Pierre et Marie Curie, à partir d'un référentiel officiel.
 3. **Prévention :** rejouer ces règles à chaque chargement et refuser une rue absente de `IRIS`.
 
-Cette amélioration n'est pas mise en œuvre : les deux corrections demandent une information que seule la source peut fournir.
+**Mise en œuvre :** le DAG `amelioration_coherence` applique le point 1 dans la copie de `Population_Evry`, et trace l'adresse d'origine dans le journal. Les adresses d'Évry liées à un compteur passent de 87,5 % à 100 %. Le point 2 demande un référentiel externe : les rues Voltaire et Pierre et Marie Curie sont listées dans `signalements_coherence.csv`.
 
 ## Processus qualité : ETL, audit, amélioration, ré-audit
 
-Le DAG `pipeline_qualite` lance tout le processus en un clic. Chaque étape attend la fin de la précédente et s'arrête si un DAG échoue :
+Le DAG `pipeline_qualite` lance tout le processus en un clic, en groupes de tâches visibles dans Airflow. Chaque étape attend la fin de la précédente et s'arrête si un DAG échoue :
 
 | Étape | DAG lancés | Données lues | Résultats |
 |---|---|---|---|
+| 0. Préparation | Vérification des sources, effacement des copies corrigées (les décisions sur les doublons sont gardées) | Sources d'origine | `dags/data/ameliore/` vidé |
 | 1. ETL | `etl_consommation_villes` | Sources d'origine | Tables cibles dans `output/` |
 | 2. Audit | Les 5 DAG d'audit | Sources d'origine | `output/audit_results/` |
-| 3. Amélioration | `amelioration_conformite`, puis `_heterogeneite`, `_completude` et `_doublons` | Sources, puis copies corrigées | `dags/data/ameliore/`, bilans |
+| 3. Amélioration | `amelioration_conformite`, puis `_heterogeneite`, `_completude`, `_coherence` et `_doublons` | Sources, puis copies corrigées | `dags/data/ameliore/`, bilans |
 | 4. Ré-audit | Les 5 mêmes DAG d'audit, avec `{"donnees": "ameliorees"}` | Copies corrigées si elles existent, sinon sources | `output/audit_results_ameliorees/` |
 
 Chaque DAG reste lançable seul. Un audit lancé sans configuration audite les sources ; avec la configuration `{"donnees": "ameliorees"}`, il réaudite les données améliorées.
 
-**Résultat du ré-audit :** la conformité des codes postaux passe à 100 % à Paris et 91,67 % à Évry, celle des CSP de Paris à 83,33 %, et les deux villes sont à la même échelle (rapport : 1,59). La complétude, les doublons et la cohérence ne changent pas : aucune valeur n'est inventée, et les corrections qui restent attendent la source ou une validation humaine.
+Chaque DAG d'amélioration suit les mêmes étapes : `verifier_sources`, `mesurer_avant`, `corriger`, `controler_schema` (la copie garde exactement les colonnes de la source), `ecrire_copies`, `journaliser`, `mesurer_apres` et `ecrire_bilan`. Pour les doublons, `corriger` est découpé en `detecter_paires`, `valider_doublons` et `reconcilier_tuples`.
+
+**Résultat du ré-audit :**
+
+| Mesure | Audit des sources | Ré-audit |
+|---|---|---|
+| Conformité de `Code_Postal`, Paris / Évry | 92,31 % / 75 % | 100 % / 100 % |
+| Conformité de `CSP`, Paris | 0 % | 100 % |
+| Même échelle Paris / Évry | Non (rapport 1 590) | Oui (rapport 1,88) |
+| Complétude de `NB_KW_Jour`, Évry | 58,33 % | 100 % |
+| Complétude de `Salair_Moyen` | 83,33 % | 100 % |
+| Complétude de `Adresse`, Évry | 66,67 % | 72,73 % |
+| Identités en double entre Paris et Évry | 6 | 0 |
+| Adresses d'Évry liées à un compteur | 87,5 % | 100 % |
+
+Le rapport vaut 1,88 au ré-audit, contre 1,59 dans le bilan de `amelioration_heterogeneite` : les 5 consommations estimées à Évry font baisser sa médiane. La complétude des adresses d'Évry monte grâce à la fusion des doublons (Martin Claire n'a plus de fiche vide), mais 3 adresses restent vides : une adresse ne s'estime pas. Deux mesures restent inchangées, faute d'information dans les données : les rues Voltaire et Pierre et Marie Curie absentes de `IRIS`, et la rue Broca rattachée à deux IRIS. Après fusion, plus personne n'est présent dans les deux villes : la règle de cohérence « même CSP à Paris et à Évry » n'a plus d'objet.
 
 **Les DAG d'amélioration**, chacun dans son propre fichier :
 
 | DAG | Ce qu'il produit dans `dags/data/ameliore/` |
 |---|---|
-| `amelioration_conformite` | Copies corrigées de `Consommation_Paris`, `Consommation_Evry` et `Population_Paris`, `signalements_conformite.csv` |
+| `amelioration_conformite` | Copies corrigées de `Consommation_Paris`, `Consommation_Evry`, `Population_Paris` et `CSP` (codes 7 et 8), `signalements_conformite.csv` |
 | `amelioration_heterogeneite` | Copie corrigée de `Consommation_Paris` |
-| `amelioration_completude` | `a_transmettre_completude.csv`, `transparence_moyennes_iris.csv` |
-| `amelioration_doublons` | `paires_a_valider_doublons.csv`, `Population_dedoublonnee.csv`, `journal_reconciliation.csv` |
+| `amelioration_completude` | Copies corrigées de `Consommation_Paris`, `Consommation_Evry` et `CSP` (valeurs estimées), `a_transmettre_completude.csv`, `transparence_moyennes_iris.csv` |
+| `amelioration_coherence` | Copie corrigée de `Population_Evry`, `signalements_coherence.csv` |
+| `amelioration_doublons` | Copies dédoublonnées de `Population_Paris` et `Population_Evry`, `paires_a_valider_doublons.csv`, `journal_reconciliation.csv` |
 
-- **Sources intactes :** les fichiers de `dags/data/` ne sont jamais modifiés. Chaque correction garde la valeur d'origine dans une colonne `<Colonne>_Origine` et repart toujours de cette valeur, si bien que relancer un DAG ne corrige jamais deux fois.
+- **Sources intactes, même schéma :** les fichiers de `dags/data/` ne sont jamais modifiés. Les copies corrigées ont exactement les mêmes colonnes que les sources ; la valeur d'origine de chaque correction est dans les journaux.
+- **Relance sans effet :** chaque règle ne touche qu'une valeur encore fausse (Paris n'est converti que si le rapport dépasse 1 000, un vide n'est rempli qu'une fois). Relancer un DAG ne change donc rien, et `pipeline_qualite` repart des sources à chaque lancement.
 - **Copie partagée :** un DAG lit la copie corrigée d'une table si elle existe, sinon la source. Les DAG d'amélioration se lancent donc l'un après l'autre, dans l'ordre ci-dessus.
-- **Traçabilité :** chaque correction de conformité et d'hétérogénéité est ajoutée à `journal_corrections.csv`, chaque fusion de doublons à `journal_reconciliation.csv`.
+- **Traçabilité :** chaque correction de conformité, d'hétérogénéité et de cohérence, et chaque estimation de complétude (avec sa méthode), est ajoutée à `journal_corrections.csv` ; chaque fusion de doublons à `journal_reconciliation.csv`.
 - **Bilan :** chaque DAG écrit `dags/data/output/audit_results/amelioration/bilan_<dimension>.csv` (mesure avant, après, objectif, atteint ou non), affiché par le tableau de bord.
 - **ETL :** il lit les sources d'origine. Ses tables cibles sont justes grâce à ses prétraitements, qui appliquent les mêmes règles que `amelioration_conformite` (CSP) et `amelioration_heterogeneite` (unité).
 - **Doublons et ré-audit :** l'audit des doublons compare les personnes à l'intérieur de chaque table. La population dédoublonnée, qui réunit Paris et Évry, n'entre donc pas dans son ré-audit.

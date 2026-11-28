@@ -1,20 +1,32 @@
 """DAG d'enchaînement : ETL -> audit -> amélioration -> ré-audit.
 
-Un seul lancement exécute tout le processus qualité, dans l'ordre :
-  1. ETL           : tables cibles (avec les prétraitements du mapping).
-  2. Audit         : les 5 audits sur les sources d'origine -> output/audit_results/.
-  3. Amélioration  : les 4 DAG d'amélioration, l'un après l'autre, car ils
-                     partagent les copies corrigées de data/ameliore/.
-  4. Ré-audit      : les 5 mêmes audits, lancés avec {"donnees": "ameliorees"} ;
-                     ils lisent les copies corrigées -> output/audit_results_ameliorees/.
+Un seul lancement exécute tout le processus qualité, en cinq groupes de tâches :
+  1. preparation    : vérifie les sources et repart de zéro (copies corrigées effacées,
+                      décisions humaines sur les doublons conservées).
+  2. etl            : tables cibles (avec les prétraitements du mapping).
+  3. audit_sources  : les 5 audits sur les sources d'origine -> output/audit_results/.
+  4. amelioration   : les 5 DAG d'amélioration, l'un après l'autre, car chacun repart
+                      des copies écrites par le précédent (data/ameliore/).
+  5. re_audit       : les 5 mêmes audits, lancés avec {"donnees": "ameliorees"} ;
+                      ils lisent les copies corrigées -> output/audit_results_ameliorees/.
 
 Chaque étape attend la fin de la précédente et s'arrête si un DAG échoue.
 Le tableau de bord compare ensuite les deux audits.
 """
 from datetime import datetime
+import os
 
 from airflow import DAG
+from airflow.operators.python import PythonOperator
 from airflow.operators.trigger_dagrun import TriggerDagRunOperator
+from airflow.utils.task_group import TaskGroup
+
+DATA_DIR = "/opt/airflow/dags/data"
+AMELIORE_DIR = os.path.join(DATA_DIR, "ameliore")
+SOURCES = ("Consommation_Paris", "Consommation_Evry", "Population_Paris", "Population_Evry",
+           "IRIS", "CSP", "Correspondance_CSP")
+# Décisions humaines de validation des doublons : jamais effacées.
+A_CONSERVER = {"paires_a_valider_doublons.csv"}
 
 AUDITS = [
     "mesure_conformite",
@@ -28,8 +40,29 @@ AMELIORATIONS = [
     "amelioration_conformite",
     "amelioration_heterogeneite",
     "amelioration_completude",
+    "amelioration_coherence",
     "amelioration_doublons",
 ]
+
+
+def verifier_sources():
+    """Toutes les sources sont présentes avant de lancer quoi que ce soit."""
+    absentes = [t for t in SOURCES if not os.path.isfile(os.path.join(DATA_DIR, f"{t}.csv"))]
+    if absentes:
+        raise FileNotFoundError(f"Sources absentes de {DATA_DIR} : {absentes}")
+    print(f"{len(SOURCES)} sources présentes")
+
+
+def reinitialiser_copies():
+    """Efface les copies corrigées et les journaux : les améliorations repartent des sources."""
+    os.makedirs(AMELIORE_DIR, exist_ok=True)
+    effaces = []
+    for nom in os.listdir(AMELIORE_DIR):
+        chemin = os.path.join(AMELIORE_DIR, nom)
+        if os.path.isfile(chemin) and nom not in A_CONSERVER:
+            os.remove(chemin)
+            effaces.append(nom)
+    print(f"{len(effaces)} fichier(s) effacé(s) ; conservés : {sorted(A_CONSERVER)}")
 
 
 def lancer(dag_id, task_id, donnees):
@@ -55,14 +88,24 @@ with DAG(
     tags=["datascale", "pipeline"],
     description="ETL -> audit des sources -> améliorations -> ré-audit des données améliorées",
 ) as dag:
-    etl = lancer("etl_consommation_villes", "etl", "sources")
-    audits = [lancer(d, f"audit__{d}", "sources") for d in AUDITS]
-    ameliorations = [lancer(d, f"amelioration__{d}", "sources") for d in AMELIORATIONS]
-    re_audits = [lancer(d, f"re_audit__{d}", "ameliorees") for d in AUDITS]
+    with TaskGroup(group_id="preparation") as preparation:
+        PythonOperator(task_id="verifier_sources", python_callable=verifier_sources) >> \
+            PythonOperator(task_id="reinitialiser_copies", python_callable=reinitialiser_copies)
 
-    etl >> audits
-    for audit in audits:
-        audit >> ameliorations[0]
-    for avant, apres in zip(ameliorations, ameliorations[1:]):
-        avant >> apres
-    ameliorations[-1] >> re_audits
+    with TaskGroup(group_id="etl") as etl:
+        lancer("etl_consommation_villes", "etl_consommation_villes", "sources")
+
+    with TaskGroup(group_id="audit_sources") as audit_sources:
+        for dag_id in AUDITS:
+            lancer(dag_id, dag_id, "sources")
+
+    with TaskGroup(group_id="amelioration") as amelioration:
+        etapes = [lancer(dag_id, dag_id, "sources") for dag_id in AMELIORATIONS]
+        for amont, aval in zip(etapes, etapes[1:]):
+            amont >> aval
+
+    with TaskGroup(group_id="re_audit") as re_audit:
+        for dag_id in AUDITS:
+            lancer(dag_id, dag_id, "ameliorees")
+
+    preparation >> etl >> audit_sources >> amelioration >> re_audit
