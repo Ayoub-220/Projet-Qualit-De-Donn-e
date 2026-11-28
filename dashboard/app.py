@@ -65,6 +65,27 @@ LIBELLES_TABLES = {
     "Consommation_Paris;Consommation_Evry": "Paris et Évry",
     "Population;Consommation": "Toutes les tables",
 }
+# Provenance de chaque mesure : table(s) et colonne(s) lues, {t} = table testée.
+SOURCES_MESURES = {
+    "Conformite_Code_Postal": "{t}.Code_Postal",
+    "Conformite_Referentiel_CSP_Brute": "{t}.CSP → CSP.ID_CSP",
+    "Conformite_Referentiel_CSP_Normalisee": "{t}.CSP → Correspondance_CSP → CSP.ID_CSP",
+    "Echelle_Conversion_Numerique": "{t}.NB_KW_Jour",
+    "Granularite_Rues_Multi_IRIS": "IRIS.ID_Rue → IRIS.ID_IRIS",
+    "Granularite_Consommations_IRIS_Ambigu": "{t}.Nom_Rue → IRIS.ID_IRIS",
+    "Coherence_Salaire_Min_Moyen_Max": "CSP.Salaire_Min, Salair_Moyen, Salaire_Max",
+    "Coherence_Adresse_Personne_Compteur": "{t}.Adresse ↔ {c}",
+    "Coherence_Rue_Compteur_IRIS": "{t}.Nom_Rue → IRIS.ID_Rue",
+    "Coherence_CSP_Identite_Paris_Evry": "Population_Paris.CSP ↔ Population_Evry.CSP",
+}
+LIBELLES_ATTRIBUTS = {
+    "NB_KW_Jour": "Consommation",
+    "ID_Adr": "Identifiant du compteur",
+    "Adresse": "Adresse",
+    "Salaire_Moyen": "Salaire moyen",
+    "Salair_Moyen": "Salaire moyen",
+}
+
 # Lignes de l'hétérogénéité affichées dans la tuile, pas dans le graphique.
 MESURES_ECHELLE = ("Echelle_Ratio_Medianes_Paris_Evry", "Echelle_Meme_Echelle_Paris_Evry")
 
@@ -141,24 +162,38 @@ def pluriel(nb, mot):
     return f"{nb} {mot}{'s' if nb > 1 else ''}"
 
 
+def source_mesure(nom, table):
+    """« Consommation_Paris.Code_Postal » : table et colonne(s) d'où vient la mesure."""
+    modele = SOURCES_MESURES.get(nom, "{t}")
+    return modele.format(t=table, c=table.replace("Population", "Consommation"))
+
+
+def avec_source(libelles, sources):
+    """Libellé lisible sur la 1re ligne, provenance sur la 2e (séparées par « | »)."""
+    return pd.DataFrame({"libelle": libelles, "source": sources,
+                         "mesure": [f"{l}|{s}" for l, s in zip(libelles, sources)]})
+
+
 def lignes_conformite(df):
     """Format commun conformite / heterogeneite / coherence : mesure, taux, detail."""
-    return pd.DataFrame({
-        "mesure": [f"{LIBELLES_MESURES.get(m, m)} · {table_lisible(t)}"
-                   for m, t in zip(df["Nom_Mesure"], df["Table_Testee"])],
-        "taux": df["Taux_Conformite_Pct"],
-        "detail": [f"{pluriel(int(e), 'ligne')} en écart sur {int(n)}"
-                   for e, n in zip(df["Nb_Erreurs"], df["Nb_Lignes_Total"])],
-    })
+    lignes = avec_source(
+        [f"{LIBELLES_MESURES.get(m, m)} · {table_lisible(t)}" for m, t in zip(df["Nom_Mesure"], df["Table_Testee"])],
+        [source_mesure(m, t) for m, t in zip(df["Nom_Mesure"], df["Table_Testee"])])
+    lignes["taux"] = df["Taux_Conformite_Pct"].values
+    lignes["detail"] = [f"{pluriel(int(e), 'ligne')} en écart sur {int(n)}"
+                        for e, n in zip(df["Nb_Erreurs"], df["Nb_Lignes_Total"])]
+    return lignes
 
 
 def lignes_completude(df):
-    return pd.DataFrame({
-        "mesure": [f"{a} · {table_lisible(t)}"
-                   for a, t in zip(df["attribut_audite"], df["table_auditee"])],
-        "taux": df["taux_completude_pct"],
-        "detail": [f"{nombre(m)} % de valeurs manquantes" for m in df["taux_valeurs_manquantes_pct"]],
-    })
+    lignes = avec_source(
+        [f"{LIBELLES_ATTRIBUTS.get(a, a)} · {table_lisible(t)}"
+         for a, t in zip(df["attribut_audite"], df["table_auditee"])],
+        [f"{t}.{'Salair_Moyen' if a == 'Salaire_Moyen' else a}"
+         for a, t in zip(df["attribut_audite"], df["table_auditee"])])
+    lignes["taux"] = df["taux_completude_pct"].values
+    lignes["detail"] = [f"{nombre(m)} % de valeurs manquantes" for m in df["taux_valeurs_manquantes_pct"]]
+    return lignes
 
 
 def preparer(audits):
@@ -191,11 +226,13 @@ def graphique_taux(lignes, avant=None):
                       on="mesure", how="left")
     df["etat"] = df["taux"].map(lambda t: ETAT_ATTEINT if t >= 100 else ETAT_SOUS)
     df["valeur"] = df["taux"].map(pct)
+    # Deux lignes par étiquette : le libellé, puis la table et la colonne d'origine.
     y = alt.Y("mesure:N", sort=None, title=None,
-              axis=alt.Axis(labelLimit=260, labelColor=ENCRE_SECONDAIRE, labelFontSize=13,
+              axis=alt.Axis(labelLimit=320, labelColor=ENCRE_SECONDAIRE, labelFontSize=12,
+                            labelLineHeight=15, labelExpr="split(datum.label, '|')",
                             ticks=False, domainColor=AXE))
-    infobulle = [alt.Tooltip("mesure:N", title="Mesure"), alt.Tooltip("valeur:N", title="Taux"),
-                 alt.Tooltip("detail:N", title="Détail")]
+    infobulle = [alt.Tooltip("libelle:N", title="Mesure"), alt.Tooltip("source:N", title="Table.colonne"),
+                 alt.Tooltip("valeur:N", title="Taux"), alt.Tooltip("detail:N", title="Détail")]
     if avant is not None:
         infobulle.append(alt.Tooltip("taux_avant:Q", title="Avant amélioration (%)", format=".2f"))
     barres = alt.Chart(df).mark_bar(size=18, cornerRadiusEnd=4).encode(
@@ -218,7 +255,7 @@ def graphique_taux(lignes, avant=None):
         x="taux:Q", y=y, text="valeur:N", tooltip=infobulle))
     # La marge de droite garde la place des valeurs, a toutes les largeurs d'ecran.
     return alt.layer(*calques).properties(
-        height=len(df) * 36 + 10, padding={"left": 5, "top": 5, "bottom": 5, "right": 62},
+        height=len(df) * 44 + 10, padding={"left": 5, "top": 5, "bottom": 5, "right": 62},
     ).configure_view(stroke=None)
 
 
@@ -305,8 +342,8 @@ def afficher_tuiles(audits, lignes, avant_audits, avant_lignes):
 def afficher_doublons(doublons):
     section("doublons", "Doublons sémantiques")
     vue = pd.DataFrame({
-        "Table": [table_lisible(t) if ";" in t else t for t in doublons["table_auditee"]],
-        "Attributs": doublons["attributs_audites"].str.replace(";", " + "),
+        "Table": doublons["table_auditee"].str.replace(";", " + "),
+        "Colonnes": doublons["attributs_audites"].str.replace(";", " + "),
         "Comparés si même": doublons["cle_regroupement"],
         "Paires testées": doublons["nb_paires_testees"],
         "Doublons": [str(d) if p else "Aucune paire à comparer" for d, p in
@@ -327,7 +364,8 @@ def afficher_restes(lignes, doublons, ameliorees):
         if cle in lignes:
             for _, l in lignes[cle].dropna(subset=["taux"]).iterrows():
                 if l["taux"] < 100:
-                    restes.append(f"- **{titre}** · {l['mesure']} : **{pct(l['taux'])}** ({l['detail']})")
+                    restes.append(f"- **{titre}** · {l['libelle']} : **{pct(l['taux'])}** "
+                                  f"({l['detail']}) — `{l['source']}`")
     if doublons is not None and int(doublons["nb_doublons_detectes"].sum()):
         restes.append(f"- **Doublons** : **{int(doublons['nb_doublons_detectes'].sum())}** "
                       "paires au-dessus du seuil")

@@ -539,7 +539,7 @@ En haut de la page, le choix « Données affichées » bascule entre deux vues :
 - **Sources d'origine** (`audit_results/`) : l'audit des fichiers fournis, avant toute correction, avec la liste des mesures sous 100 %.
 - **Après amélioration** (`audit_results_ameliorees/`) : le ré-audit des copies corrigées. Chaque tuile indique l'écart avec l'audit des sources, et un trait gris marque sur chaque barre la valeur d'avant. La page liste ce qui reste sous 100 %, puis le tableau « Améliorations : avant / après », un onglet par dimension, qui réunit les bilans des DAG d'amélioration.
 
-Chaque section rappelle en une phrase ce que mesure sa métrique. Pour les sources, si un fichier d'audit manque, le tableau de bord cherche une copie à la racine du projet. Il indique en bas de page les fichiers lus et leur date, et signale ceux qui manquent.
+Chaque section rappelle en une phrase ce que mesure sa métrique. Sous le libellé de chaque mesure figurent la table et la colonne d'où elle vient (par exemple `Consommation_Paris.Code_Postal`, ou `Consommation_Evry.Nom_Rue → IRIS.ID_Rue` pour une règle qui relie deux tables). Pour les sources, si un fichier d'audit manque, le tableau de bord cherche une copie à la racine du projet. Il indique en bas de page les fichiers lus et leur date, et signale ceux qui manquent.
 
 ![Aperçu du tableau de bord, vue « Après amélioration »](dashboard/dashboard.png)
 
