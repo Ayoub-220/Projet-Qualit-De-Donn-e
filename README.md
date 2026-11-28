@@ -4,7 +4,7 @@
 
 Ce projet alimente trois tables cibles à partir de six sources, mesure la qualité de ces données selon cinq dimensions (conformité, hétérogénéité, complétude, doublons et cohérence), puis définit un processus d'amélioration pour chacune. Chacun est mis en œuvre par un DAG d'amélioration, qui corrige ou estime les valeurs quand c'est possible ; seules les corrections qui demandent une information absente des données restent signalées.
 
-Le mapping commence par des **prétraitements**, pour que les tables cibles soient justes : conversion de l'unité de Paris, traduction des CSP de Paris en codes et harmonisation de l'écriture des IRIS. Les requêtes supposent que `NB_KW_Jour` et `Salair_Moyen` sont numériques. La fonction `UNACCENT` nécessite l'extension PostgreSQL du même nom.
+Le mapping commence par des **prétraitements**, pour que les tables cibles soient justes : conversion de l'unité de Paris, traduction des CSP de Paris en codes, harmonisation de l'écriture des IRIS et rattachement par le code postal des rues qui traversent plusieurs IRIS. Les requêtes supposent que `NB_KW_Jour` et `Salair_Moyen` sont numériques. La fonction `UNACCENT` nécessite l'extension PostgreSQL du même nom.
 
 Le DAG `etl.py` applique ces prétraitements et ce mapping avec Spark SQL. Il écrit les trois tables dans `dags/data/output/`, avec les mêmes résultats que ces requêtes, arrondis à deux décimales. Les fichiers sources ne sont jamais modifiés : les DAG de mesure de la qualité les auditent tels quels.
 
@@ -99,7 +99,7 @@ Le code postal de chaque quartier est une information publique (arrondissement d
 
 Certains problèmes ne sont pas corrigés, faute d'information fiable :
 
-- `Etudiant` et `Retraitée` n'ont pas de code dans `CSP` : ces 2 personnes de Paris sont écartées par la jointure.
+- `Etudiant` et `Retraitée` n'ont pas de code dans `CSP` : ces 2 personnes de Paris sont écartées par la jointure. Les codes INSEE 7 et 8 ne sont ajoutés que dans les copies améliorées (voir la conformité).
 - Les consommations et adresses manquantes ne sont pas estimées par l'ETL : `AVG` ignore les valeurs manquantes, et un IRIS sans aucune consommation connue garde une moyenne vide. Les estimations sont faites à part, par `amelioration_completude`.
 - La consommation de 548,49 kWh par jour (rue Pierre et Marie Curie, Évry), 62 fois la médiane de la ville, est conservée : rien ne prouve qu'elle soit fausse.
 - Les codes postaux invalides n'interviennent dans aucune jointure : ils sont sans effet sur les tables cibles.
@@ -206,7 +206,7 @@ Certains liens ne peuvent pas être de vraies clés étrangères SQL, car les va
 | `Population_Paris(CSP)` | `CSP(ID_CSP)` | Clé étrangère après traduction par `Correspondance_CSP` (libellés dans la source) |
 | `Population_Paris(Adresse)` | `Consommation_Paris(N, Nom_Rue)` | Lien logique après normalisation |
 | `Population_Evry(Adresse)` | `Consommation_Evry(N, Nom_Rue)` | Lien logique après normalisation |
-| `Consommation_Paris(Nom_Rue)` | `IRIS(ID_Rue)`, avec `ID_Ville = 'Paris'` | Lien logique |
+| `Consommation_Paris(Nom_Rue, Code_Postal)` | `IRIS(ID_Rue)`, avec `ID_Ville = 'Paris'` ; `IRIS_Code_Postal` pour une rue à plusieurs IRIS | Lien logique |
 | `Consommation_Evry(Nom_Rue)` | `IRIS(ID_Rue)`, avec `ID_Ville = 'Evry-Courcouronnes'` | Lien logique sur la fin du libellé |
 
 **Tables cibles**
@@ -224,7 +224,7 @@ Certains liens ne peuvent pas être de vraies clés étrangères SQL, car les va
 | Facteur | Étape | Attributs ciblés |
 |---|---|---|
 | Conformité | Source | `Code_Postal` (Paris, Évry), `CSP` (Paris, Évry, par rapport au référentiel) |
-| Hétérogénéité des échelles | Source | `NB_KW_Jour` (Paris, Évry) |
+| Hétérogénéité des échelles | Source | `NB_KW_Jour` (Paris, Évry) ; granularité : `ID_Rue` et `ID_IRIS` (`IRIS`), `Nom_Rue` (Paris, Évry) |
 | Complétude | Source | `NB_KW_Jour`, `Adresse` et `ID_Adr` (Paris, Évry), `Salair_Moyen` (`CSP`) |
 | Doublons sémantiques | Source | `Nom_Rue`, `Nom` et `Prénom` (Paris, Évry) |
 | Cohérence | Source | Salaires de `CSP`, `Adresse` et `CSP` (Paris, Évry) face aux autres sources |
@@ -235,10 +235,11 @@ Les objectifs sont des propositions.
 
 | Mesure | Paris | Évry | Objectif |
 |---|---|---|---|
-| Conformité de `Code_Postal` | 92,31 % | 75 % | 100 %, après validation de `91000a` |
+| Conformité de `Code_Postal` | 92,31 % | 75 % | 100 % |
 | Conformité de `CSP` | 0 % | 100 % | 100 % des libellés reconnus |
 | Médiane de `NB_KW_Jour` | 14 000,85 | 8,81 | Rapport (1 590 aujourd'hui) sous le seuil de 1 000 après conversion |
 | Même échelle de `NB_KW_Jour` (Paris / Évry) | Non | Non | Oui |
+| Compteurs rattachés à un seul IRIS | 69,23 % | 100 % | 100 % |
 | Complétude de `NB_KW_Jour` | 100 % | 58,33 % | Valeurs manquantes demandées à la source |
 | Complétude de `Adresse` | 100 % | 66,67 % | Valeurs manquantes demandées à la source |
 | Complétude de `ID_Adr` | 100 % | 100 % | 100 % |
@@ -295,7 +296,7 @@ Une valeur est corrigée automatiquement quand la règle ne laisse aucun doute, 
 3. **Libellés sans code :** `Etudiant` et `Retraitée` n'ont aucune catégorie dans le référentiel, qui ne couvre que les actifs (codes 1 à 6). On l'étend avec les codes de la nomenclature INSEE : 7 (Retraités) et 8 (Autres personnes sans activité professionnelle, dont les étudiants). Leur salaire vaut « Non applicable » : ces personnes n'ont pas de salaire professionnel, ce n'est pas une valeur manquante.
 4. **Prévention :** refuser à l'entrée tout code postal qui ne compte pas 5 chiffres et toute CSP absente du référentiel.
 
-**Mise en œuvre :** le DAG `amelioration_conformite` applique les points 1 à 3 et liste les valeurs à valider dans `signalements_conformite.csv`.
+**Mise en œuvre :** le DAG `amelioration_conformite` applique les points 1 à 3 et liste dans `signalements_conformite.csv` les valeurs sans référence fiable ; avec nos données, il n'en reste aucune.
 
 | Mesure | Avant | Après |
 |---|---|---|
@@ -518,8 +519,8 @@ Le rapport vaut 1,88 au ré-audit, contre 1,59 dans le bilan de `amelioration_he
 - **Copie partagée :** un DAG lit la copie corrigée d'une table si elle existe, sinon la source. Les DAG d'amélioration se lancent donc l'un après l'autre, dans l'ordre ci-dessus.
 - **Traçabilité :** chaque correction de conformité, d'hétérogénéité et de cohérence, et chaque estimation de complétude (avec sa méthode), est ajoutée à `journal_corrections.csv` ; chaque fusion de doublons à `journal_reconciliation.csv`.
 - **Bilan :** chaque DAG écrit `dags/data/output/audit_results/amelioration/bilan_<dimension>.csv` (mesure avant, après, objectif, atteint ou non), affiché par le tableau de bord.
-- **ETL :** il lit les sources d'origine. Ses tables cibles sont justes grâce à ses prétraitements, qui appliquent les mêmes règles que `amelioration_conformite` (CSP) et `amelioration_heterogeneite` (unité).
-- **Doublons et ré-audit :** l'audit des doublons compare les personnes à l'intérieur de chaque table. La population dédoublonnée, qui réunit Paris et Évry, n'entre donc pas dans son ré-audit.
+- **ETL :** il lit les sources d'origine. Ses tables cibles sont justes grâce à ses prétraitements, qui appliquent les mêmes règles que `amelioration_conformite` (CSP) et `amelioration_heterogeneite` (unité, écriture des IRIS, rattachement par code postal).
+- **Doublons et ré-audit :** l'audit des doublons compare les personnes de chaque table, puis de Paris et Évry réunis. Au ré-audit, il lit les copies de `Population_Paris` et `Population_Evry`, dont les doublons fusionnés ont été retirés : 6 identités en double avant, 0 après.
 
 ## Tableau de bord
 
