@@ -1,6 +1,6 @@
 from datetime import datetime
 from airflow import DAG
-from airflow.operators.python import PythonOperator
+from airflow.operators.python import PythonOperator, get_current_context
 from airflow.utils.task_group import TaskGroup
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
@@ -9,8 +9,25 @@ import csv
 import pandas as pd
 
 DATA_DIR = '/opt/airflow/dags/data'
-DOSSIER_RESULTATS = os.path.join(DATA_DIR, 'output', 'audit_results', 'conformite')
-FICHIER_RESULTATS = os.path.join(DOSSIER_RESULTATS, 'audit_conformite.csv')
+
+
+def donnees_ameliorees():
+    """Vrai quand le DAG est lancé avec {"donnees": "ameliorees"} : ré-audit après amélioration."""
+    return get_current_context()['params'].get('donnees') == 'ameliorees'
+
+
+def chemin_donnees(nom_fichier):
+    """Fichier audité : la copie améliorée si on ré-audite et qu'elle existe, sinon la source."""
+    if donnees_ameliorees():
+        copie = os.path.join(DATA_DIR, 'ameliore', nom_fichier)
+        if os.path.isfile(copie):
+            return copie
+    return os.path.join(DATA_DIR, nom_fichier)
+
+
+def dossier_resultats():
+    racine = 'audit_results_ameliorees' if donnees_ameliorees() else 'audit_results'
+    return os.path.join(DATA_DIR, 'output', racine, 'conformite')
 
 # Noms actuels et anciens noms possibles dans votre depot.
 SOURCES = {
@@ -35,7 +52,7 @@ COLONNES_EXPORT = [
 
 def trouver_fichier(source):
     for nom in SOURCES[source]:
-        chemin = os.path.join(DATA_DIR, nom)
+        chemin = chemin_donnees(nom)
         if os.path.isfile(chemin):
             return chemin
     raise FileNotFoundError(
@@ -95,7 +112,9 @@ def code_csp_normalise(champ):
     on les laisse non conformes plutot que de leur inventer une categorie.
     """
     texte = normaliser_texte(champ)
-    return (F.when(texte.rlike(r'^[1-6]$'), texte)
+    # Un code deja numerique est garde tel quel ; le referentiel decide s'il existe
+    # (1 a 6 dans la source, 7 et 8 ajoutes par amelioration_conformite).
+    return (F.when(texte.rlike(r'^[0-9]+$'), texte)
             .when(texte.isin('CADRE', 'CADRES ET PROFESSIONS INTELLECTUELLES SUPERIEURES'), F.lit('3'))
             .when(texte == 'PROFESSIONS INTERMEDIAIRES', F.lit('4'))
             .when(texte.isin('EMPLOYE', 'EMPLOYES', 'EMPLOYEE', 'EMPLOYEES'), F.lit('5'))
@@ -178,11 +197,13 @@ def exporter_csv_metriques(**context):
             raise ValueError(f"Pas de resultat pour {source}")
         lignes.extend(resultat)
 
-    os.makedirs(DOSSIER_RESULTATS, exist_ok=True)
+    dossier = dossier_resultats()
+    fichier = os.path.join(dossier, 'audit_conformite.csv')
+    os.makedirs(dossier, exist_ok=True)
     df = pd.DataFrame(lignes, columns=COLONNES_EXPORT)
     # CSV final unique ; pas de dossier Parquet/JSON temporaire.
-    df.to_csv(FICHIER_RESULTATS, index=False, encoding='utf-8-sig')
-    print(f"[Export OK] {len(df)} mesures dans {FICHIER_RESULTATS}")
+    df.to_csv(fichier, index=False, encoding='utf-8-sig')
+    print(f"[Export OK] {len(df)} mesures dans {fichier}")
 
 
 GROUPES = {
@@ -199,6 +220,8 @@ with DAG(
     catchup=False,
     max_active_runs=1,
     max_active_tasks=3,
+    # "sources" : audit des données d'origine ; "ameliorees" : ré-audit des copies améliorées.
+    params={'donnees': 'sources'},
     tags=['datascale', 'conformite'],
     description='Conformite des codes postaux et CSP (avant/apres harmonisation)',
 ) as dag:
