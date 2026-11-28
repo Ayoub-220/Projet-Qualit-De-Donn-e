@@ -1,8 +1,9 @@
 """DAG d'enchaînement : ETL -> audit -> amélioration -> ré-audit.
 
 Un seul lancement exécute tout le processus qualité, en cinq groupes de tâches :
-  1. preparation    : vérifie les sources et repart de zéro (copies corrigées effacées,
-                      décisions humaines sur les doublons conservées).
+  1. preparation    : vérifie les sources, vérifie que les DAG lancés existent et les sort
+                      de pause, puis repart de zéro (copies corrigées effacées, décisions
+                      humaines sur les doublons conservées).
   2. etl            : tables cibles (avec les prétraitements du mapping).
   3. audit_sources  : les 5 audits sur les sources d'origine -> output/audit_results/.
   4. amelioration   : les 5 DAG d'amélioration, l'un après l'autre, car chacun repart
@@ -53,6 +54,29 @@ def verifier_sources():
     print(f"{len(SOURCES)} sources présentes")
 
 
+def activer_dags():
+    """Vérifie que chaque DAG lancé existe et le sort de pause.
+
+    Avec AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION=true (docker-compose), un DAG
+    nouveau est en pause : l'exécution déclenchée resterait en attente pour toujours.
+    """
+    from airflow.models import DagModel
+
+    a_lancer = ["etl_consommation_villes"] + AUDITS + AMELIORATIONS
+    absents, actives = [], []
+    for dag_id in a_lancer:
+        modele = DagModel.get_dagmodel(dag_id)
+        if modele is None:
+            absents.append(dag_id)
+        elif modele.is_paused:
+            modele.set_is_paused(is_paused=False)
+            actives.append(dag_id)
+    if absents:
+        raise ValueError(f"DAG introuvables dans Airflow (fichier absent de dags/ ou en erreur "
+                         f"d'import) : {absents}")
+    print(f"{len(a_lancer)} DAG présents ; sortis de pause : {actives or 'aucun'}")
+
+
 def reinitialiser_copies():
     """Efface les copies corrigées et les journaux : les améliorations repartent des sources."""
     os.makedirs(AMELIORE_DIR, exist_ok=True)
@@ -89,8 +113,9 @@ with DAG(
     description="ETL -> audit des sources -> améliorations -> ré-audit des données améliorées",
 ) as dag:
     with TaskGroup(group_id="preparation") as preparation:
-        PythonOperator(task_id="verifier_sources", python_callable=verifier_sources) >> \
-            PythonOperator(task_id="reinitialiser_copies", python_callable=reinitialiser_copies)
+        (PythonOperator(task_id="verifier_sources", python_callable=verifier_sources)
+         >> PythonOperator(task_id="activer_dags", python_callable=activer_dags)
+         >> PythonOperator(task_id="reinitialiser_copies", python_callable=reinitialiser_copies))
 
     with TaskGroup(group_id="etl") as etl:
         lancer("etl_consommation_villes", "etl_consommation_villes", "sources")
