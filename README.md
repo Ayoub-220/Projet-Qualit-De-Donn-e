@@ -2,11 +2,15 @@
 
 **Projet M2 DataScale** : consommation électrique et population de Paris et d'Évry-Courcouronnes.
 
-Ce projet alimente trois tables cibles à partir de six sources, mesure la qualité de ces données selon cinq dimensions (conformité, hétérogénéité, complétude, doublons et cohérence), puis définit un processus d'amélioration pour chacune. Chacun est mis en œuvre par un DAG d'amélioration, qui corrige ou estime les valeurs quand c'est possible ; seules les corrections qui demandent une information absente des données restent signalées.
+Ce projet alimente trois tables cibles à partir de six sources, mesure la qualité de ces données selon cinq dimensions (conformité, hétérogénéité, complétude, cohérence et doublons), puis définit un processus d'amélioration pour chacune. Chacun est mis en œuvre par un DAG d'amélioration, qui corrige ou estime les valeurs quand c'est possible ; seules les corrections qui demandent une information absente des données restent signalées.
 
 Le mapping commence par des **prétraitements**, pour que les tables cibles soient justes : conversion de l'unité de Paris, traduction des CSP de Paris en codes, harmonisation de l'écriture des IRIS et rattachement par le code postal des rues qui traversent plusieurs IRIS. Les requêtes supposent que `NB_KW_Jour` et `Salair_Moyen` sont numériques. La fonction `UNACCENT` nécessite l'extension PostgreSQL du même nom.
 
 Le DAG `etl.py` applique ces prétraitements et ce mapping avec Spark SQL. Il écrit les trois tables dans `dags/data/output/`, avec les mêmes résultats que ces requêtes, arrondis à deux décimales. Les fichiers sources ne sont jamais modifiés : les DAG de mesure de la qualité les auditent tels quels.
+
+![Exécution du DAG etl_consommation_villes dans Airflow](assets/gifs/etl_consommation_villes.gif)
+
+*Les animations de ce rapport sont des exécutions réelles des DAG dans Airflow, accélérées.*
 
 ## Création des tables cibles
 
@@ -226,8 +230,8 @@ Certains liens ne peuvent pas être de vraies clés étrangères SQL, car les va
 | Conformité | Source | `Code_Postal` (Paris, Évry), `CSP` (Paris, Évry, par rapport au référentiel) |
 | Hétérogénéité des échelles | Source | `NB_KW_Jour` (Paris, Évry) ; granularité : `ID_Rue` et `ID_IRIS` (`IRIS`), `Nom_Rue` (Paris, Évry) |
 | Complétude | Source | `NB_KW_Jour`, `Adresse` et `ID_Adr` (Paris, Évry), `Salair_Moyen` (`CSP`) |
-| Doublons sémantiques | Source | `Nom_Rue`, `Nom` et `Prénom` (Paris, Évry) |
 | Cohérence | Source | Salaires de `CSP`, `Adresse` et `CSP` (Paris, Évry) face aux autres sources |
+| Doublons sémantiques | Source | `Nom_Rue`, `Nom` et `Prénom` (Paris, Évry) |
 
 ### Résultats
 
@@ -244,12 +248,12 @@ Les objectifs sont des propositions.
 | Complétude de `Adresse` | 100 % | 66,67 % | Valeurs manquantes demandées à la source |
 | Complétude de `ID_Adr` | 100 % | 100 % | 100 % |
 | Complétude de `Salair_Moyen` (table `CSP`, commune aux deux villes) | 83,33 % | 83,33 % | Valeur manquante demandée à la source |
-| Doublons dans une même table | 0 | 0 | 0 |
-| Identités en double entre Paris et Évry (population réunie) | 6 | 6 | 0 |
 | Cohérence des salaires (min ≤ moyen ≤ max, table `CSP`) | 100 % | 100 % | 100 % |
 | Adresses de personnes liées à un compteur | 100 % | 87,5 % | 100 % |
 | Compteurs dont la rue figure dans `IRIS` | 100 % | 66,67 % | 100 % |
 | Même CSP pour une personne présente dans les deux villes | 100 % | 100 % | 100 % |
+| Doublons dans une même table | 0 | 0 | 0 |
+| Identités en double entre Paris et Évry (population réunie) | 6 | 6 | 0 |
 
 ### Démarche d'amélioration commune
 
@@ -262,11 +266,15 @@ Chaque mesure suit le même cycle :
 5. **Prévenir** le retour de l'erreur par un contrôle en entrée du pipeline.
 6. **Mesurer à nouveau** : relancer les audits sur les données améliorées (ré-audit), et comparer au premier audit. Chaque DAG d'amélioration écrit aussi son propre bilan avant/après.
 
+Chaque dimension se termine par son **métamodèle** : la dimension, sa métrique, la méthode de mesure (le DAG d'audit) et l'objet mesuré, puis les mesures des CSV d'audit, avant et après amélioration. Le ré-audit passe après toutes les améliorations : une mesure peut donc aussi bouger à cause d'une autre dimension.
+
 Une valeur est corrigée automatiquement quand la règle ne laisse aucun doute, et estimée quand une estimation fiable existe. Une valeur estimée est toujours marquée comme telle et reste à confirmer par la source. Dans les autres cas, elle est signalée pour validation par le responsable des données.
 
 ### 1. Conformité à un format, une codification
 
-![DAG Conformité](assets/conformite.png)
+| Audit : `mesure_conformite` | Amélioration : `amelioration_conformite` |
+|:---:|:---:|
+| ![Exécution du DAG mesure_conformite dans Airflow](assets/gifs/mesure_conformite.gif) | ![Exécution du DAG amelioration_conformite dans Airflow](assets/gifs/amelioration_conformite.gif) |
 
 **Définition :** vérifie que les données respectent un format prédéfini ou appartiennent à un ensemble de valeurs autorisées.
 
@@ -304,9 +312,28 @@ Une valeur est corrigée automatiquement quand la règle ne laisse aucun doute, 
 | Conformité de `Code_Postal`, Évry | 75 % | 100 % |
 | Conformité de `CSP`, Paris | 0 % | 100 % |
 
+**Métamodèle de la conformité : avant et après**
+
+![Métamodèle de la conformité : dimension Conformité ; métrique : taux de valeurs conformes ; méthode de mesure : DAG mesure_conformite ; objet mesuré : Code_Postal et CSP ; mesure : avant et après](assets/metamodele_conformite.png)
+
+<table>
+<tr><th colspan="2" align="left">Mesure (CSV d'audit)</th><th colspan="3">Avant : audit des sources</th><th colspan="3">Après : ré-audit</th></tr>
+<tr><th align="left"><code>Nom_Mesure</code></th><th align="left"><code>Table_Testee</code></th><th>Lignes</th><th>Erreurs</th><th>Taux (%)</th><th>Lignes</th><th>Erreurs</th><th>Taux (%)</th></tr>
+<tr><td><code>Conformite_Code_Postal</code></td><td>Consommation_Paris</td><td align="right">13</td><td align="right">1</td><td align="right">92,31</td><td align="right">13</td><td align="right"><b>0</b></td><td align="right"><b>100</b></td></tr>
+<tr><td><code>Conformite_Code_Postal</code></td><td>Consommation_Evry</td><td align="right">12</td><td align="right">3</td><td align="right">75</td><td align="right">12</td><td align="right"><b>0</b></td><td align="right"><b>100</b></td></tr>
+<tr><td><code>Conformite_Referentiel_CSP_Brute</code></td><td>Population_Paris</td><td align="right">12</td><td align="right">12</td><td align="right">0</td><td align="right"><b>7</b></td><td align="right"><b>0</b></td><td align="right"><b>100</b></td></tr>
+<tr><td><code>Conformite_Referentiel_CSP_Normalisee</code></td><td>Population_Paris</td><td align="right">12</td><td align="right">2</td><td align="right">83,33</td><td align="right"><b>7</b></td><td align="right"><b>0</b></td><td align="right"><b>100</b></td></tr>
+<tr><td><code>Conformite_Referentiel_CSP_Brute</code></td><td>Population_Evry</td><td align="right">12</td><td align="right">0</td><td align="right">100</td><td align="right"><b>11</b></td><td align="right">0</td><td align="right">100</td></tr>
+<tr><td><code>Conformite_Referentiel_CSP_Normalisee</code></td><td>Population_Evry</td><td align="right">12</td><td align="right">0</td><td align="right">100</td><td align="right"><b>11</b></td><td align="right">0</td><td align="right">100</td></tr>
+</table>
+
+Données : `audit_conformite.csv`, dans `output/audit_results/conformite/` (avant) et `output/audit_results_ameliorees/conformite/` (après). En gras : ce qui a changé. Les nombres de lignes de `Population` baissent au ré-audit (12 puis 7 à Paris, 12 puis 11 à Évry) : il passe après la fusion des doublons.
+
 ### 2. Hétérogénéité des échelles
 
-![DAG Hétérogénéité](assets/heterogeneite_granularite.png)
+| Audit : `mesure_heterogeneite_granularite` | Amélioration : `amelioration_heterogeneite` |
+|:---:|:---:|
+| ![Exécution du DAG mesure_heterogeneite_granularite dans Airflow](assets/gifs/mesure_heterogeneite_granularite.gif) | ![Exécution du DAG amelioration_heterogeneite dans Airflow](assets/gifs/amelioration_heterogeneite.gif) |
 
 **Définition :** détecte les ruptures d'homogénéité dans les unités de mesure, qui faussent les calculs.
 
@@ -352,9 +379,29 @@ La rue Broca reste rattachée à deux IRIS dans `IRIS`, ce qui est normal : elle
 | Compteurs de Paris à IRIS non ambigu | 69,23 % | 100 % |
 | IRIS écrits de plusieurs façons | 1 (`AGUADO` / `Aguado`) | 0 |
 
+**Métamodèle de l'hétérogénéité : avant et après**
+
+![Métamodèle de l'hétérogénéité : dimension Hétérogénéité ; métrique : booléen « même échelle » et taux ; méthode de mesure : DAG mesure_heterogeneite_granularite ; objet mesuré : NB_KW_Jour et ID_IRIS ; mesure : avant et après](assets/metamodele_heterogeneite.png)
+
+<table>
+<tr><th colspan="2" align="left">Mesure (CSV d'audit)</th><th colspan="4">Avant : audit des sources</th><th colspan="4">Après : ré-audit</th></tr>
+<tr><th align="left"><code>Nom_Mesure</code></th><th align="left"><code>Table_Testee</code></th><th>Lignes</th><th>Erreurs</th><th>Taux (%)</th><th>Valeur</th><th>Lignes</th><th>Erreurs</th><th>Taux (%)</th><th>Valeur</th></tr>
+<tr><td><code>Echelle_Conversion_Numerique</code></td><td>Consommation_Paris</td><td align="right">13</td><td align="right">0</td><td align="right">100</td><td align="right">—</td><td align="right">13</td><td align="right">0</td><td align="right">100</td><td align="right">—</td></tr>
+<tr><td><code>Echelle_Conversion_Numerique</code></td><td>Consommation_Evry</td><td align="right">7</td><td align="right">0</td><td align="right">100</td><td align="right">—</td><td align="right"><b>12</b></td><td align="right">0</td><td align="right">100</td><td align="right">—</td></tr>
+<tr><td><code>Granularite_Rues_Multi_IRIS</code></td><td>IRIS</td><td align="right">12</td><td align="right">1</td><td align="right">91,67</td><td align="right">—</td><td align="right">12</td><td align="right">1</td><td align="right">91,67</td><td align="right">—</td></tr>
+<tr><td><code>Granularite_Consommations_IRIS_Ambigu</code></td><td>Consommation_Paris</td><td align="right">13</td><td align="right">4</td><td align="right">69,23</td><td align="right">—</td><td align="right">13</td><td align="right"><b>0</b></td><td align="right"><b>100</b></td><td align="right">—</td></tr>
+<tr><td><code>Granularite_Consommations_IRIS_Ambigu</code></td><td>Consommation_Evry</td><td align="right">12</td><td align="right">0</td><td align="right">100</td><td align="right">—</td><td align="right">12</td><td align="right">0</td><td align="right">100</td><td align="right">—</td></tr>
+<tr><td><code>Echelle_Ratio_Medianes_Paris_Evry</code></td><td>Consommation_Paris ; Consommation_Evry</td><td align="right">1</td><td align="right">1</td><td align="right">0</td><td align="right">1 590,02</td><td align="right">1</td><td align="right"><b>0</b></td><td align="right"><b>100</b></td><td align="right"><b>1,88</b></td></tr>
+<tr><td><code>Echelle_Meme_Echelle_Paris_Evry</code></td><td>Consommation_Paris ; Consommation_Evry</td><td align="right">1</td><td align="right">1</td><td align="right">0</td><td align="right">Non</td><td align="right">1</td><td align="right"><b>0</b></td><td align="right"><b>100</b></td><td align="right"><b>Oui</b></td></tr>
+</table>
+
+Données : `audit_heterogeneite.csv`, dans `output/audit_results/heterogeneite/` (avant) et `output/audit_results_ameliorees/heterogeneite/` (après). En gras : ce qui a changé. Le rapport des médianes vaut 1,88 au ré-audit, et non 1,59 : il passe après la complétude, qui a estimé 5 consommations à Évry (7 lignes mesurées, puis 12).
+
 ### 3. Complétude des données
 
-![DAG Complétude](assets/completude.png)
+| Audit : `metrique_completude` | Amélioration : `amelioration_completude` |
+|:---:|:---:|
+| ![Exécution du DAG metrique_completude dans Airflow](assets/gifs/metrique_completude.gif) | ![Exécution du DAG amelioration_completude dans Airflow](assets/gifs/amelioration_completude.gif) |
 
 **Définition :** évalue la proportion de données manquantes par rapport au volume nécessaire aux calculs cibles.
 
@@ -401,9 +448,85 @@ La complétude du salaire baisse alors que la CSP 6 est estimée : la conformit�
 
 Le DAG écrit aussi `a_transmettre_completude.csv`, qui liste les 6 valeurs estimées à faire confirmer et les 4 adresses à demander à la source, et `transparence_moyennes_iris.csv`, qui donne pour chaque IRIS le nombre de compteurs mesurés, estimés et manquants.
 
-### 4. Détection et élimination des doublons sémantiques
+**Métamodèle de la complétude : avant et après**
 
-![DAG Doublons](assets/doublons.png)
+![Métamodèle de la complétude : dimension Complétude ; métrique : taux de valeurs renseignées ; méthode de mesure : DAG metrique_completude ; objet mesuré : NB_KW_Jour, Adresse et salaire moyen ; mesure : avant et après](assets/metamodele_completude.png)
+
+<table>
+<tr><th colspan="3" align="left">Mesure (CSV d'audit)</th><th colspan="2">Avant : audit des sources</th><th colspan="2">Après : ré-audit</th></tr>
+<tr><th align="left"><code>type_mesure</code></th><th align="left"><code>table_auditee</code></th><th align="left"><code>attribut_audite</code></th><th>Complétude (%)</th><th>Manquants (%)</th><th>Complétude (%)</th><th>Manquants (%)</th></tr>
+<tr><td><code>Valeurs manquantes métiers</code></td><td>Consommation_Paris</td><td>NB_KW_Jour</td><td align="right">100</td><td align="right">0</td><td align="right">100</td><td align="right">0</td></tr>
+<tr><td><code>Clés primaires manquantes</code></td><td>Consommation_Paris</td><td>ID_Adr</td><td align="right">100</td><td align="right">0</td><td align="right">100</td><td align="right">0</td></tr>
+<tr><td><code>Valeurs manquantes métiers</code></td><td>Consommation_Evry</td><td>NB_KW_Jour</td><td align="right">58,33</td><td align="right">41,67</td><td align="right"><b>100</b></td><td align="right"><b>0</b></td></tr>
+<tr><td><code>Clés primaires manquantes</code></td><td>Consommation_Evry</td><td>ID_Adr</td><td align="right">100</td><td align="right">0</td><td align="right">100</td><td align="right">0</td></tr>
+<tr><td><code>Clés primaires manquantes</code></td><td>Population_Paris</td><td>Adresse</td><td align="right">100</td><td align="right">0</td><td align="right">100</td><td align="right">0</td></tr>
+<tr><td><code>Clés primaires manquantes</code></td><td>Population_Evry</td><td>Adresse</td><td align="right">66,67</td><td align="right">33,33</td><td align="right"><b>72,73</b></td><td align="right"><b>27,27</b></td></tr>
+<tr><td><code>Valeurs manquantes référentiel CSP</code></td><td>CSP</td><td>Salaire_Moyen</td><td align="right">83,33</td><td align="right">16,67</td><td align="right"><b>75</b></td><td align="right"><b>25</b></td></tr>
+</table>
+
+Données : `audit_completude.csv`, dans `output/audit_results/completude/` (avant) et `output/audit_results_ameliorees/completude/` (après). En gras : ce qui a changé. Le salaire moyen baisse à 75 % : la CSP 6 est estimée, mais les CSP 7 et 8 ajoutées par la conformité n'ont pas de salaire connu (6 lignes renseignées sur 8).
+
+### 4. Cohérence des données
+
+| Audit : `mesure_coherence` | Amélioration : `amelioration_coherence` |
+|:---:|:---:|
+| ![Exécution du DAG mesure_coherence dans Airflow](assets/gifs/mesure_coherence.gif) | ![Exécution du DAG amelioration_coherence dans Airflow](assets/gifs/amelioration_coherence.gif) |
+
+**Définition :** vérifie qu'une donnée ne contredit ni une autre donnée de la même table, ni celle d'une autre source.
+
+**DAG :** `mesure_coherence` (`dags/metrique_coherence.py`), qui écrit `coherence/audit_coherence.csv`.
+
+**Métrique :** taux de cohérence par règle, soit la part des lignes qui respectent la règle. Les valeurs manquantes ne sont pas testées : elles relèvent de la complétude.
+
+**Règles testées**
+
+| Règle | Table testée | Lignes testées | Incohérentes | Taux |
+|---|---|---|---|---|
+| `Salaire_Min` ≤ `Salair_Moyen` ≤ `Salaire_Max` | `CSP` | 5 | 0 | 100 % |
+| L'adresse d'une personne correspond à un compteur de sa ville | `Population_Paris` | 12 | 0 | 100 % |
+| L'adresse d'une personne correspond à un compteur de sa ville | `Population_Evry` | 8 | 1 | 87,5 % |
+| La rue d'un compteur existe dans `IRIS` pour sa ville | `Consommation_Paris` | 13 | 0 | 100 % |
+| La rue d'un compteur existe dans `IRIS` pour sa ville | `Consommation_Evry` | 12 | 4 | 66,67 % |
+| Une personne présente dans les deux villes a la même CSP | `Population_Paris` et `Population_Evry` | 6 | 0 | 100 % |
+
+Les adresses sont comparées comme dans l'ETL, sans tenir compte de la casse, des accents et des espaces. Les CSP de Paris sont traduites par `Correspondance_CSP` avant la comparaison.
+
+**Constat**
+
+- À Évry, `2bis rue Voltaire` (Ahmed Roy) ne correspond à aucun compteur : le compteur de la rue Voltaire est au n° 2.
+- Les rues Voltaire et Pierre et Marie Curie (4 compteurs) sont absentes de `IRIS` : ces compteurs n'entrent dans aucune moyenne par IRIS.
+- Les salaires de `CSP` et les CSP des six identités communes aux deux villes sont cohérents.
+
+**Comment nous allons améliorer**
+
+1. **Adresses :** quand une adresse ne correspond à aucun compteur, mais qu'elle y correspond une fois le suffixe du numéro retiré, la ramener au numéro du compteur : `bis`, `ter` et `quater` désignent le même immeuble. `2bis rue Voltaire` devient `2 rue Voltaire`.
+2. **Référentiel IRIS :** compléter `IRIS` avec les rues Voltaire et Pierre et Marie Curie, à partir d'un référentiel officiel.
+3. **Prévention :** rejouer ces règles à chaque chargement et refuser une rue absente de `IRIS`.
+
+**Mise en œuvre :** le DAG `amelioration_coherence` applique le point 1 dans la copie de `Population_Evry`, et trace l'adresse d'origine dans le journal. Les adresses d'Évry liées à un compteur passent de 87,5 % à 100 %. Le point 2 demande un référentiel externe : les rues Voltaire et Pierre et Marie Curie sont listées dans `signalements_coherence.csv`.
+
+**Métamodèle de la cohérence : avant et après**
+
+![Métamodèle de la cohérence : dimension Cohérence ; métrique : taux de lignes cohérentes ; méthode de mesure : DAG mesure_coherence ; objet mesuré : salaires, Adresse, rue et CSP ; mesure : avant et après](assets/metamodele_coherence.png)
+
+<table>
+<tr><th colspan="2" align="left">Mesure (CSV d'audit)</th><th colspan="3">Avant : audit des sources</th><th colspan="3">Après : ré-audit</th></tr>
+<tr><th align="left"><code>Nom_Mesure</code></th><th align="left"><code>Table_Testee</code></th><th>Lignes</th><th>Erreurs</th><th>Taux (%)</th><th>Lignes</th><th>Erreurs</th><th>Taux (%)</th></tr>
+<tr><td><code>Coherence_Salaire_Min_Moyen_Max</code></td><td>CSP</td><td align="right">5</td><td align="right">0</td><td align="right">100</td><td align="right"><b>6</b></td><td align="right">0</td><td align="right">100</td></tr>
+<tr><td><code>Coherence_Adresse_Personne_Compteur</code></td><td>Population_Paris</td><td align="right">12</td><td align="right">0</td><td align="right">100</td><td align="right"><b>7</b></td><td align="right">0</td><td align="right">100</td></tr>
+<tr><td><code>Coherence_Adresse_Personne_Compteur</code></td><td>Population_Evry</td><td align="right">8</td><td align="right">1</td><td align="right">87,5</td><td align="right">8</td><td align="right"><b>0</b></td><td align="right"><b>100</b></td></tr>
+<tr><td><code>Coherence_Rue_Compteur_IRIS</code></td><td>Consommation_Paris</td><td align="right">13</td><td align="right">0</td><td align="right">100</td><td align="right">13</td><td align="right">0</td><td align="right">100</td></tr>
+<tr><td><code>Coherence_Rue_Compteur_IRIS</code></td><td>Consommation_Evry</td><td align="right">12</td><td align="right">4</td><td align="right">66,67</td><td align="right">12</td><td align="right">4</td><td align="right">66,67</td></tr>
+<tr><td><code>Coherence_CSP_Identite_Paris_Evry</code></td><td>Population_Paris ; Population_Evry</td><td align="right">6</td><td align="right">0</td><td align="right">100</td><td align="right"><b>0</b></td><td align="right">0</td><td align="right"><b>—</b></td></tr>
+</table>
+
+Données : `audit_coherence.csv`, dans `output/audit_results/coherence/` (avant) et `output/audit_results_ameliorees/coherence/` (après). En gras : ce qui a changé. Après la fusion des doublons, plus personne n'est présent dans les deux villes : la dernière règle n'a plus de ligne à tester.
+
+### 5. Détection et élimination des doublons sémantiques
+
+| Audit : `metrique_doublons_semantiques` | Amélioration : `amelioration_doublons` |
+|:---:|:---:|
+| ![Exécution du DAG metrique_doublons_semantiques dans Airflow](assets/gifs/metrique_doublons_semantiques.gif) | ![Exécution du DAG amelioration_doublons dans Airflow](assets/gifs/amelioration_doublons.gif) |
 
 **Définition :** identifie des enregistrements qui représentent la même entité réelle malgré des différences d'écriture (fautes de frappe, abréviations, variations de format).
 
@@ -439,44 +562,27 @@ Il peut s'agir de doublons, d'homonymes ou de personnes ayant déménagé. L'aud
 
 Les 6 paires sont confirmées automatiquement. Martin Claire est gardée à Paris (seule fiche avec une adresse) ; les 5 autres à Évry. La population passe de 24 à 18 personnes (7 à Paris, 11 à Évry), et le ré-audit ne trouve plus aucune identité en double entre Paris et Évry (0 sur 153 paires).
 
-### 5. Cohérence des données
+**Métamodèle de les doublons : avant et après**
 
-**Définition :** vérifie qu'une donnée ne contredit ni une autre donnée de la même table, ni celle d'une autre source.
+![Métamodèle de les doublons : dimension Doublons ; métrique : paires au-dessus du seuil de similarité 0,85 ; méthode de mesure : DAG metrique_doublons_semantiques ; objet mesuré : Nom_Rue, Nom et Prénom ; mesure : avant et après](assets/metamodele_doublons.png)
 
-**DAG :** `mesure_coherence` (`dags/metrique_coherence.py`), qui écrit `coherence/audit_coherence.csv`.
+<table>
+<tr><th colspan="4" align="left">Mesure (CSV d'audit)</th><th colspan="2">Avant : audit des sources</th><th colspan="2">Après : ré-audit</th></tr>
+<tr><th align="left"><code>type_mesure</code></th><th align="left"><code>table_auditee</code></th><th align="left"><code>attributs_audites</code></th><th align="left"><code>cle_regroupement</code></th><th>Doublons</th><th>Paires testées</th><th>Doublons</th><th>Paires testées</th></tr>
+<tr><td><code>Variations de Rue</code></td><td>Consommation_Paris</td><td>Nom_Rue</td><td>Code_Postal</td><td align="right">0</td><td align="right">0</td><td align="right">0</td><td align="right">0</td></tr>
+<tr><td><code>Variations de Rue</code></td><td>Consommation_Evry</td><td>Nom_Rue</td><td>Code_Postal</td><td align="right">0</td><td align="right">28</td><td align="right">0</td><td align="right"><b>36</b></td></tr>
+<tr><td><code>Variations d'Identité</code></td><td>Population_Paris</td><td>Nom ; Prenom</td><td>Adresse</td><td align="right">0</td><td align="right">0</td><td align="right">0</td><td align="right">0</td></tr>
+<tr><td><code>Variations d'Identité</code></td><td>Population_Evry</td><td>Nom ; Prenom</td><td>Adresse</td><td align="right">0</td><td align="right">1</td><td align="right">0</td><td align="right">1</td></tr>
+<tr><td><code>Variations d'Identité</code></td><td>Population_Paris ; Population_Evry</td><td>Nom ; Prenom</td><td>Aucune (Paris et Évry réunis)</td><td align="right">6</td><td align="right">276</td><td align="right"><b>0</b></td><td align="right"><b>153</b></td></tr>
+</table>
 
-**Métrique :** taux de cohérence par règle, soit la part des lignes qui respectent la règle. Les valeurs manquantes ne sont pas testées : elles relèvent de la complétude.
-
-**Règles testées**
-
-| Règle | Table testée | Lignes testées | Incohérentes | Taux |
-|---|---|---|---|---|
-| `Salaire_Min` ≤ `Salair_Moyen` ≤ `Salaire_Max` | `CSP` | 5 | 0 | 100 % |
-| L'adresse d'une personne correspond à un compteur de sa ville | `Population_Paris` | 12 | 0 | 100 % |
-| L'adresse d'une personne correspond à un compteur de sa ville | `Population_Evry` | 8 | 1 | 87,5 % |
-| La rue d'un compteur existe dans `IRIS` pour sa ville | `Consommation_Paris` | 13 | 0 | 100 % |
-| La rue d'un compteur existe dans `IRIS` pour sa ville | `Consommation_Evry` | 12 | 4 | 66,67 % |
-| Une personne présente dans les deux villes a la même CSP | `Population_Paris` et `Population_Evry` | 6 | 0 | 100 % |
-
-Les adresses sont comparées comme dans l'ETL, sans tenir compte de la casse, des accents et des espaces. Les CSP de Paris sont traduites par `Correspondance_CSP` avant la comparaison.
-
-**Constat**
-
-- À Évry, `2bis rue Voltaire` (Ahmed Roy) ne correspond à aucun compteur : le compteur de la rue Voltaire est au n° 2.
-- Les rues Voltaire et Pierre et Marie Curie (4 compteurs) sont absentes de `IRIS` : ces compteurs n'entrent dans aucune moyenne par IRIS.
-- Les salaires de `CSP` et les CSP des six identités communes aux deux villes sont cohérents.
-
-**Comment nous allons améliorer**
-
-1. **Adresses :** quand une adresse ne correspond à aucun compteur, mais qu'elle y correspond une fois le suffixe du numéro retiré, la ramener au numéro du compteur : `bis`, `ter` et `quater` désignent le même immeuble. `2bis rue Voltaire` devient `2 rue Voltaire`.
-2. **Référentiel IRIS :** compléter `IRIS` avec les rues Voltaire et Pierre et Marie Curie, à partir d'un référentiel officiel.
-3. **Prévention :** rejouer ces règles à chaque chargement et refuser une rue absente de `IRIS`.
-
-**Mise en œuvre :** le DAG `amelioration_coherence` applique le point 1 dans la copie de `Population_Evry`, et trace l'adresse d'origine dans le journal. Les adresses d'Évry liées à un compteur passent de 87,5 % à 100 %. Le point 2 demande un référentiel externe : les rues Voltaire et Pierre et Marie Curie sont listées dans `signalements_coherence.csv`.
+Données : `audit_doublons.csv`, dans `output/audit_results/doublons/` (avant) et `output/audit_results_ameliorees/doublons/` (après). En gras : ce qui a changé. Le nombre de paires testées entre les deux villes passe de 276 à 153 : la population est passée de 24 à 18 personnes.
 
 ## Processus qualité : ETL, audit, amélioration, ré-audit
 
 Le DAG `pipeline_qualite` lance tout le processus en un clic, en groupes de tâches visibles dans Airflow. Chaque étape attend la fin de la précédente et s'arrête si un DAG échoue :
+
+![Exécution du DAG pipeline_qualite dans Airflow : préparation, ETL, audit des sources, améliorations, ré-audit](assets/gifs/pipeline_qualite.gif)
 
 | Étape | DAG lancés | Données lues | Résultats |
 |---|---|---|---|
@@ -497,12 +603,12 @@ Chaque DAG d'amélioration suit les mêmes étapes : `verifier_sources`, `mesure
 | Conformité de `Code_Postal`, Paris / Évry | 92,31 % / 75 % | 100 % / 100 % |
 | Conformité de `CSP`, Paris | 0 % | 100 % |
 | Même échelle Paris / Évry | Non (rapport 1 590) | Oui (rapport 1,88) |
+| Compteurs de Paris à IRIS non ambigu | 69,23 % | 100 % |
 | Complétude de `NB_KW_Jour`, Évry | 58,33 % | 100 % |
 | Complétude de `Salair_Moyen` | 83,33 % | 75 % (CSP 7 et 8 sans salaire connu) |
 | Complétude de `Adresse`, Évry | 66,67 % | 72,73 % |
-| Identités en double entre Paris et Évry | 6 | 0 |
 | Adresses d'Évry liées à un compteur | 87,5 % | 100 % |
-| Compteurs de Paris à IRIS non ambigu | 69,23 % | 100 % |
+| Identités en double entre Paris et Évry | 6 | 0 |
 
 Le rapport vaut 1,88 au ré-audit, contre 1,59 dans le bilan de `amelioration_heterogeneite` : les 5 consommations estimées à Évry font baisser sa médiane. La complétude des adresses d'Évry monte grâce à la fusion des doublons (Martin Claire n'a plus de fiche vide), mais 3 adresses restent vides : une adresse ne s'estime pas. Une seule mesure reste inchangée, faute d'information : les rues Voltaire et Pierre et Marie Curie, absentes de `IRIS`. La rue Broca reste rattachée à deux IRIS dans `IRIS`, ce qui est un fait, mais ses compteurs ne sont plus ambigus. Après fusion, plus personne n'est présent dans les deux villes : la règle de cohérence « même CSP à Paris et à Évry » n'a plus d'objet.
 
@@ -531,10 +637,10 @@ Le tableau de bord affiche les métriques produites par les DAG, sans les recalc
 | DAG | Fichier produit |
 |---|---|
 | `mesure_conformite` | `conformite/audit_conformite.csv` |
-| `metrique_completude` | `completude/audit_completude.csv` |
 | `mesure_heterogeneite_granularite` | `heterogeneite/audit_heterogeneite.csv` |
-| `metrique_doublons_semantiques` | `doublons/audit_doublons.csv` |
+| `metrique_completude` | `completude/audit_completude.csv` |
 | `mesure_coherence` | `coherence/audit_coherence.csv` |
+| `metrique_doublons_semantiques` | `doublons/audit_doublons.csv` |
 | `amelioration_*` | `amelioration/bilan_<dimension>.csv` |
 
 En haut de la page, le choix « Données affichées » bascule entre deux vues :
@@ -543,6 +649,12 @@ En haut de la page, le choix « Données affichées » bascule entre deux vues :
 - **Après amélioration** (`audit_results_ameliorees/`) : le ré-audit des copies corrigées. Chaque tuile indique l'écart avec l'audit des sources, et un trait gris marque sur chaque barre la valeur d'avant. La page liste ce qui reste sous 100 %, puis le tableau « Améliorations : avant / après », un onglet par dimension, qui réunit les bilans des DAG d'amélioration.
 
 Chaque section rappelle en une phrase ce que mesure sa métrique. Sous le libellé de chaque mesure figurent la table et la colonne d'où elle vient (par exemple `Consommation_Paris.Code_Postal`, ou `Consommation_Evry.Nom_Rue → IRIS.ID_Rue` pour une règle qui relie deux tables). Pour les sources, si un fichier d'audit manque, le tableau de bord cherche une copie à la racine du projet. Il indique en bas de page les fichiers lus et leur date, et signale ceux qui manquent.
+
+**Vue « Sources d'origine »** : l'audit des fichiers fournis, avant toute correction.
+
+![Aperçu du tableau de bord, vue « Sources d'origine »](dashboard/dashboard_sources.png)
+
+**Vue « Après amélioration »** : le ré-audit des copies corrigées, avec l'écart par rapport aux sources.
 
 ![Aperçu du tableau de bord, vue « Après amélioration »](dashboard/dashboard.png)
 
