@@ -1,25 +1,3 @@
-"""Détection, validation et réconciliation des doublons.
-
-Validation automatique : une paire d'identités au nom identique (similarité 1,0) et à
-la même CSP est confirmée. Les données ne contiennent aucune date : impossible de savoir
-quelle adresse est la plus récente. La référence est donc le tuple le plus complet ;
-à égalité, le choix est arbitraire et documenté : Évry, ce qui conserve à chaque ville
-le plus de fiches complètes.
-
-Validation humaine : dans ameliore/paires_a_valider_doublons.csv, modifier Decision
-(Confirme / Rejete / À valider) et, pour un conflit de valeurs, Reference =
-Table|Identifiant du tuple à privilégier, puis relancer. Une décision humaine remplace
-la décision automatique ; elle est conservée seulement si les données de la paire sont
-inchangées. Les sources restent intactes. Les rues sont signalées, jamais fusionnées ici.
-
-Réconciliation : les copies data/ameliore/Population_Paris.csv et Population_Evry.csv
-gardent exactement le schéma des sources. Un groupe fusionné n'y garde que son tuple de
-référence, complété des valeurs réconciliées ; les autres tuples du groupe sont retirés.
-Chaque fusion est tracée dans data/ameliore/journal_reconciliation.csv.
-
-Étapes : verifier_sources -> detecter_paires -> valider_doublons -> reconcilier_tuples
-         -> controler_schema -> ecrire_copies -> journaliser -> ecrire_bilan
-"""
 from datetime import datetime
 import csv
 import hashlib

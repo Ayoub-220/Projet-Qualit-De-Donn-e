@@ -1,18 +1,3 @@
-"""DAG d'amélioration : cohérence.
-
-Règle corrigée : l'adresse d'une personne doit correspondre à un compteur de sa ville.
-Quand aucune correspondance n'existe, mais qu'elle existe une fois le suffixe du numéro
-retiré (« 2bis rue Voltaire » -> compteur du « 2 rue Voltaire »), l'adresse est ramenée
-au numéro du compteur : bis, ter et quater désignent le même immeuble.
-
-La correction va dans data/ameliore/Population_<Ville>.csv, qui garde exactement le schéma
-de la source ; seules les adresses sans compteur sont touchées, donc relancer le DAG ne
-change rien de plus. Les rues absentes de IRIS sont signalées dans
-data/ameliore/signalements_coherence.csv : aucune donnée ne permet de deviner leur IRIS.
-
-Étapes : verifier_sources -> mesurer_avant -> corriger -> controler_schema
-         -> ecrire_copies -> journaliser -> mesurer_apres -> ecrire_bilan
-"""
 from datetime import datetime
 import csv
 import os
