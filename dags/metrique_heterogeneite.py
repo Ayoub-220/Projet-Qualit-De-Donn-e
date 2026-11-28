@@ -17,15 +17,33 @@ import os
 import tempfile
 
 from airflow import DAG
-from airflow.operators.python import PythonOperator
+from airflow.operators.python import PythonOperator, get_current_context
 from airflow.utils.task_group import TaskGroup
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 
 # Dossier monté dans le conteneur Airflow (./dags -> /opt/airflow/dags).
 DATA_DIR = "/opt/airflow/dags/data"
-OUTPUT_DIR = os.path.join(DATA_DIR, "output", "audit_results", "heterogeneite")
-OUTPUT_CSV = os.path.join(OUTPUT_DIR, "audit_heterogeneite.csv")  # Lu par le dashboard.
+
+
+def donnees_ameliorees():
+    """Vrai quand le DAG est lancé avec {"donnees": "ameliorees"} : ré-audit après amélioration."""
+    return get_current_context()["params"].get("donnees") == "ameliorees"
+
+
+def chemin_donnees(nom_fichier):
+    """Fichier audité : la copie améliorée si on ré-audite et qu'elle existe, sinon la source."""
+    if donnees_ameliorees():
+        copie = os.path.join(DATA_DIR, "ameliore", nom_fichier)
+        if os.path.isfile(copie):
+            return copie
+    return os.path.join(DATA_DIR, nom_fichier)
+
+
+def dossier_resultats():
+    """audit_results/ (sources) ou audit_results_ameliorees/ (ré-audit) : lus par le dashboard."""
+    racine = "audit_results_ameliorees" if donnees_ameliorees() else "audit_results"
+    return os.path.join(DATA_DIR, "output", racine, "heterogeneite")
 
 # Même noms de fichiers que l'ETL : on prend le premier qui existe.
 FICHIERS = {
@@ -53,7 +71,7 @@ VERSION_AUDIT = "heterogeneite_booleen_meme_echelle_v3"  # Affichée dans les lo
 def chemin_source(table):
     """Renvoie le chemin du fichier de la table, ou une erreur claire s'il manque."""
     for nom in FICHIERS[table]:
-        chemin = os.path.join(DATA_DIR, nom)
+        chemin = chemin_donnees(nom)
         if os.path.isfile(chemin):
             return chemin
     raise FileNotFoundError(
@@ -334,22 +352,24 @@ def exporter_csv(**context):
 
     # Écriture sûre : on écrit un fichier temporaire, puis on le renomme.
     # Si la tâche plante en cours, l'ancien CSV reste intact (jamais à moitié écrit).
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    dossier = dossier_resultats()
+    sortie = os.path.join(dossier, "audit_heterogeneite.csv")
+    os.makedirs(dossier, exist_ok=True)
     temporaire = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w", newline="", encoding="utf-8", dir=OUTPUT_DIR,
+            mode="w", newline="", encoding="utf-8", dir=dossier,
             prefix=".audit_heterogeneite_", suffix=".csv", delete=False,
         ) as fichier:
             temporaire = fichier.name
             writer = csv.DictWriter(fichier, fieldnames=COLONNES_CSV)
             writer.writeheader()
             writer.writerows(lignes)
-        os.replace(temporaire, OUTPUT_CSV)  # Remplacement en une seule opération.
+        os.replace(temporaire, sortie)  # Remplacement en une seule opération.
     finally:
         if temporaire and os.path.isfile(temporaire):  # Nettoie en cas d'échec.
             os.remove(temporaire)
-    print(f"{len(lignes)} mesures exportées : {OUTPUT_CSV}")
+    print(f"{len(lignes)} mesures exportées : {sortie}")
 
 
 # --- Enchaînement des tâches -------------------------------------------------
@@ -363,6 +383,8 @@ with DAG(
     catchup=False,
     max_active_runs=1,
     max_active_tasks=2,
+    # "sources" : audit des données d'origine ; "ameliorees" : ré-audit des copies améliorées.
+    params={"donnees": "sources"},
     tags=["datascale", "heterogeneite", "granularite"],
     description="Conversion, même échelle Paris/Évry (rapport des médianes, seuil 1000) et granularité IRIS",
 ) as dag:

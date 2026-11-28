@@ -17,12 +17,20 @@ import csv
 import os
 
 from airflow import DAG
-from airflow.operators.python import PythonOperator
+from airflow.operators.python import PythonOperator, get_current_context
 from pyspark.sql import SparkSession
 
 DATA_DIR = "/opt/airflow/dags/data"
-OUTPUT_DIR = os.path.join(DATA_DIR, "output", "audit_results", "coherence")
-OUTPUT_CSV = os.path.join(OUTPUT_DIR, "audit_coherence.csv")
+
+
+def donnees_ameliorees():
+    """Vrai quand le DAG est lancé avec {"donnees": "ameliorees"} : ré-audit après amélioration."""
+    return get_current_context()["params"].get("donnees") == "ameliorees"
+
+
+def dossier_resultats():
+    racine = "audit_results_ameliorees" if donnees_ameliorees() else "audit_results"
+    return os.path.join(DATA_DIR, "output", racine, "coherence")
 
 TABLES = {
     "CSP": ("ID_CSP", "Salair_Moyen", "Salaire_Min", "Salaire_Max"),
@@ -107,6 +115,11 @@ REGLES = {
 
 
 def chemin(table):
+    """Fichier audité : la copie améliorée si on ré-audite et qu'elle existe, sinon la source."""
+    if donnees_ameliorees():
+        copie = os.path.join(DATA_DIR, "ameliore", f"{table}.csv")
+        if os.path.isfile(copie):
+            return copie
     return os.path.join(DATA_DIR, f"{table}.csv")
 
 
@@ -159,14 +172,16 @@ def exporter_csv(**context):
             raise ValueError(f"Comptage invalide : {r}")
         taux = round(100 * (r["total"] - r["erreurs"]) / r["total"], 2) if r["total"] else None
         lignes.append([r["mesure"], "Cohérence", r["table"], r["total"], r["erreurs"], taux])
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-    temporaire = OUTPUT_CSV + ".tmp"
+    dossier = dossier_resultats()
+    sortie = os.path.join(dossier, "audit_coherence.csv")
+    os.makedirs(dossier, exist_ok=True)
+    temporaire = sortie + ".tmp"
     with open(temporaire, "w", encoding="utf-8", newline="") as fichier:
         ecriture = csv.writer(fichier)
         ecriture.writerow(COLONNES_CSV)
         ecriture.writerows(lignes)
-    os.replace(temporaire, OUTPUT_CSV)
-    print(f"{len(lignes)} mesures exportées : {OUTPUT_CSV}")
+    os.replace(temporaire, sortie)
+    print(f"{len(lignes)} mesures exportées : {sortie}")
 
 
 with DAG(
@@ -175,6 +190,8 @@ with DAG(
     schedule_interval=None,
     catchup=False,
     max_active_runs=1,
+    # "sources" : audit des données d'origine ; "ameliorees" : ré-audit des copies améliorées.
+    params={"donnees": "sources"},
     tags=["datascale", "qualite", "coherence"],
     description="Cohérence des salaires, adresses, rues/IRIS et CSP entre Paris et Évry",
 ) as dag:
