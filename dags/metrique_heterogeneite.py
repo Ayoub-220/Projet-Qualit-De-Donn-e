@@ -53,8 +53,8 @@ FICHIERS = {
 }
 # Colonnes indispensables : sans elles, le DAG s'arrête dès la vérification.
 ATTENDUES = {
-    "Consommation_Paris": ("Nom_Rue", "NB_KW_Jour"),
-    "Consommation_Evry": ("Nom_Rue", "NB_KW_Jour"),
+    "Consommation_Paris": ("Nom_Rue", "Code_Postal", "NB_KW_Jour"),
+    "Consommation_Evry": ("Nom_Rue", "Code_Postal", "NB_KW_Jour"),
     "IRIS": ("ID_Rue", "ID_Ville", "ID_IRIS"),
 }
 # Format commun à tous nos CSV d'audit (une ligne = une mesure).
@@ -243,6 +243,11 @@ def calculer_granularite():
     Val de Grace 1). Ce n'est pas forcément une erreur de donnée : c'est la
     jointure par nom de rue qui devient ambiguë, et les compteurs de la rue
     sont alors comptés dans les deux IRIS.
+
+    Ré-audit : si amelioration_heterogeneite a publié le référentiel
+    ameliore/IRIS_Code_Postal.csv, un compteur d'une rue ambiguë n'est plus
+    ambigu quand un seul de ses IRIS a son code postal (Broca, 75005 :
+    Val de Grace 1). L'audit des sources, lui, ne dispose que du nom de rue.
     """
     spark = (SparkSession.builder.appName("DQ_Granularite_IRIS")
              .master("local[2]").config("spark.sql.shuffle.partitions", "4")
@@ -261,19 +266,35 @@ def calculer_granularite():
         total_cles = cles.count()                      # 12 rues
         ambigues = cles.filter(F.col("nb_iris") > 1).select("ville", "rue")
         n_ambigues = ambigues.count()                  # 1 rue : BROCA
+        referentiel = os.path.join(DATA_DIR, "ameliore", "IRIS_Code_Postal.csv")
+        cp_iris = None
+        if donnees_ameliorees() and os.path.isfile(referentiel):
+            cp_iris = (spark.read.option("header", True).option("sep", ";").csv(referentiel)
+                       .select(F.trim("ID_IRIS").alias("iris"), F.trim("Code_Postal").alias("cp_iris")))
         # Impact : combien de compteurs sont sur une rue ambiguë ?
         impacts = {}
         for table, ville in (("Consommation_Paris", "PARIS"),
                              ("Consommation_Evry", "EVRY")):
             conso = (lire_csv(spark, table)
-                     .select(rue_normalisee(F.col("Nom_Rue")).alias("rue"))
+                     .select(rue_normalisee(F.col("Nom_Rue")).alias("rue"),
+                             # Chiffres du code postal ("750050" -> "75005").
+                             F.substring(F.regexp_replace(F.col("Code_Postal"), "[^0-9]", ""), 1, 5).alias("cp"))
                      .filter(F.length("rue") > 0)
-                     .withColumn("ville", F.lit(ville)))
+                     .withColumn("ville", F.lit(ville))
+                     .withColumn("ligne", F.monotonically_increasing_id()))
             # Toutes les lignes ayant une rue, même sans consommation
             # (Évry : 12 lignes ici, contre 7 valeurs numériques).
             total = conso.count()
             # Jointure interne = garde seulement les compteurs des rues ambiguës.
-            impact = conso.join(ambigues, ["ville", "rue"], "inner").count()
+            sur_rue_ambigue = conso.join(ambigues, ["ville", "rue"], "inner")
+            if cp_iris is None:
+                impact = sur_rue_ambigue.count()
+            else:
+                # Ambigu seulement si le code postal ne désigne pas exactement un IRIS de la rue.
+                candidats = (sur_rue_ambigue.join(iris, ["ville", "rue"]).join(cp_iris, "iris", "left")
+                             .groupBy("ligne")
+                             .agg(F.sum(F.when(F.col("cp") == F.col("cp_iris"), 1).otherwise(0)).alias("n")))
+                impact = candidats.filter(F.col("n") != 1).count()
             impacts[table] = {"total": int(total), "ambigues": int(impact)}
             # Résultat : Paris 4 sur 13 (les 4 compteurs Broca), Évry 0 sur 12.
         return {"table": "IRIS", "total_cles": int(total_cles),

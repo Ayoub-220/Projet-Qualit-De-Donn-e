@@ -24,7 +24,7 @@ from airflow.utils.task_group import TaskGroup
 DATA_DIR = "/opt/airflow/dags/data"
 AMELIORE_DIR = os.path.join(DATA_DIR, "ameliore")
 SOURCES = ("Consommation_Paris", "Consommation_Evry", "Population_Paris", "Population_Evry",
-           "IRIS", "CSP", "Correspondance_CSP")
+           "IRIS", "CSP", "Correspondance_CSP", "IRIS_Code_Postal")
 # Décisions humaines de validation des doublons : jamais effacées.
 A_CONSERVER = {"paires_a_valider_doublons.csv"}
 

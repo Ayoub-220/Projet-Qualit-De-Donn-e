@@ -42,6 +42,7 @@ Chaque prétraitement corrige un problème relevé par l'audit, qui empêcherait
 | `NB_KW_Jour` de Paris divisé par 1 000 | Paris en Wh, Évry en kWh (rapport des médianes : 1 590) | Toutes les consommations sont en kWh |
 | CSP de Paris traduites en codes | Libellés (`Cadre`) au lieu des codes du référentiel (`3`) | Les personnes de Paris entrent dans `Consommation_CSP` |
 | Une seule écriture par IRIS | `AGUADO` et `Aguado` désignent le même IRIS | Une seule ligne `Aguado` dans `Consommation_IRIS_Evry` |
+| Rue à plusieurs IRIS rattachée par le code postal | La rue Broca traverse Croulebarbe 7 (13e) et Val de Grace 1 (5e) | Ses 4 compteurs (75005) ne comptent plus que dans `Val de Grace 1` |
 
 ```sql
 -- Paris : de Wh en kWh
@@ -68,12 +69,33 @@ SELECT p.ID_Personne, p.Adresse, t.ID_CSP AS CSP
 FROM Population_Paris p
 JOIN Correspondance_CSP t ON LOWER(TRIM(p.CSP)) = LOWER(t.Libelle);
 
--- IRIS : une seule écriture par IRIS (AGUADO et Aguado deviennent Aguado)
+-- IRIS de Paris : code postal de l'arrondissement (fichier dags/data/IRIS_Code_Postal.csv)
+CREATE TABLE IRIS_Code_Postal (
+    ID_IRIS VARCHAR(50) PRIMARY KEY,
+    Code_Postal VARCHAR(5)
+);
+INSERT INTO IRIS_Code_Postal VALUES
+    ('Clignancourt 1', '75018'),
+    ('Croulebarbe 7', '75013'),
+    ('Hopital Saint-Louis 3', '75010'),
+    ('Pere Lachaise 1', '75020'),
+    ('Saint-Georges 7', '75009'),
+    ('Val de Grace 1', '75005');
+
+-- IRIS : une seule écriture par IRIS (AGUADO et Aguado deviennent Aguado),
+-- nombre d'IRIS de la rue et code postal de l'IRIS
 CREATE VIEW IRIS_Prep AS
-SELECT ID_Rue, ID_Ville,
-       MAX(TRIM(ID_IRIS)) OVER (PARTITION BY LOWER(TRIM(ID_IRIS))) AS ID_IRIS
-FROM IRIS;
+SELECT i.ID_Rue, i.ID_Ville,
+       MAX(TRIM(i.ID_IRIS)) OVER (PARTITION BY LOWER(TRIM(i.ID_IRIS))) AS ID_IRIS,
+       n.Nb_IRIS, r.Code_Postal AS Code_Postal_IRIS
+FROM IRIS i
+JOIN (SELECT LOWER(TRIM(ID_Rue)) AS Rue, ID_Ville, COUNT(DISTINCT LOWER(TRIM(ID_IRIS))) AS Nb_IRIS
+      FROM IRIS GROUP BY LOWER(TRIM(ID_Rue)), ID_Ville) n
+  ON LOWER(TRIM(i.ID_Rue)) = n.Rue AND i.ID_Ville = n.ID_Ville
+LEFT JOIN IRIS_Code_Postal r ON LOWER(TRIM(i.ID_IRIS)) = LOWER(r.ID_IRIS);
 ```
+
+Le code postal de chaque quartier est une information publique (arrondissement du quartier), extérieure aux sources : c'est pourquoi elle est rangée dans un référentiel du projet, comme `Correspondance_CSP`.
 
 Certains problèmes ne sont pas corrigés, faute d'information fiable :
 
@@ -84,7 +106,7 @@ Certains problèmes ne sont pas corrigés, faute d'information fiable :
 
 ## Alimentation de `Consommation_IRIS_Paris`
 
-À Paris, `Nom_Rue` et `ID_Rue` contiennent le même libellé. Le rapprochement se fait sur la rue et sur la ville, car `ID_Ville` contient un nom de ville et non un code postal. La rue Broca est rattachée à deux IRIS, et rien ne permet de savoir dans lequel se trouve chaque compteur : ses compteurs comptent donc à la fois dans `Croulebarbe 7` et dans `Val de Grace 1` (voir l'amélioration de la granularité).
+À Paris, `Nom_Rue` et `ID_Rue` contiennent le même libellé. Le rapprochement se fait sur la rue et sur la ville, car `ID_Ville` contient un nom de ville et non un code postal. La rue Broca est rattachée à deux IRIS, `Croulebarbe 7` (13e) et `Val de Grace 1` (5e) : pour cette rue, le code postal du compteur départage les deux. Ses 4 compteurs sont en 75005, donc dans `Val de Grace 1`.
 
 ```sql
 INSERT INTO Consommation_IRIS_Paris (ID_IRIS, Conso_moyenne_annuelle)
@@ -95,6 +117,9 @@ FROM Consommation_Paris_Prep c
 JOIN IRIS_Prep i
     ON LOWER(TRIM(c.Nom_Rue)) = LOWER(TRIM(i.ID_Rue))
    AND i.ID_Ville = 'Paris'
+   -- Rue à plusieurs IRIS : l'IRIS dont le code postal est celui du compteur
+   AND (i.Nb_IRIS = 1
+        OR LEFT(TRIM(c.Code_Postal), 5) = i.Code_Postal_IRIS)
 GROUP BY i.ID_IRIS;
 ```
 
@@ -151,11 +176,12 @@ Consommations moyennes annuelles en kWh, arrondies à deux décimales.
 | `Consommation_IRIS_Paris` | | `Consommation_IRIS_Evry` | |
 |---|---|---|---|
 | Clignancourt 1 | 4 927,71 | Aguado | 3 030,70 |
-| Croulebarbe 7 | 5 383,91 | Champs Elysees | 2 717,40 |
-| Hopital Saint-Louis 3 | 4 453,68 | Champtier du Coq | 3 214,00 |
-| Pere Lachaise 1 | 6 570,25 | Parc aux Lievres | *(aucune consommation connue)* |
-| Saint-Georges 7 | 5 110,13 | Pyramides Centre | 7 178,40 |
-| Val de Grace 1 | 5 383,91 | | |
+| Hopital Saint-Louis 3 | 4 453,68 | Champs Elysees | 2 717,40 |
+| Pere Lachaise 1 | 6 570,25 | Champtier du Coq | 3 214,00 |
+| Saint-Georges 7 | 5 110,13 | Parc aux Lievres | *(aucune consommation connue)* |
+| Val de Grace 1 | 5 383,91 | Pyramides Centre | 7 178,40 |
+
+`Croulebarbe 7` n'apparaît plus : ses seuls compteurs étaient ceux de la rue Broca, qui sont en 75005, donc dans `Val de Grace 1`.
 
 | `Consommation_CSP` | Conso moyenne annuelle | Salaire moyen |
 |---|---|---|
@@ -300,7 +326,7 @@ Le DAG `mesure_heterogeneite_granularite` vérifie aussi que chaque valeur rense
 3. **Prévention :** ajouter l'unité attendue à la description de chaque source et bloquer le chargement si les deux villes ne sont pas à la même échelle.
 4. **Contrôle :** sur les données corrigées, le rapport des médianes vaut 1,59 et les deux villes sont à la même échelle. `Consommation_CSP` ne mélange plus deux unités. L'audit, lui, mesure toujours la source brute et reste à « Non » tant que le fournisseur n'a pas corrigé l'unité.
 
-**Mise en œuvre :** le DAG `amelioration_heterogeneite` divise `NB_KW_Jour` de Paris par 1 000 dans la copie corrigée, et trace chaque valeur d'origine dans le journal.
+**Mise en œuvre :** le DAG `amelioration_heterogeneite` divise par 1 000 les consommations de la ville dont la médiane est la plus haute (Paris), seulement si les deux villes ne sont pas à la même échelle, et trace chaque valeur d'origine dans le journal. Le même DAG améliore aussi la granularité (ci-dessous).
 
 | Mesure | Avant | Après |
 |---|---|---|
@@ -309,22 +335,21 @@ Le DAG `mesure_heterogeneite_granularite` vérifie aussi que chaque valeur rense
 
 **Comment nous allons améliorer la granularité**
 
-Les 4 compteurs de la rue Broca sont comptés dans deux IRIS, car le nom de la rue ne suffit pas à les départager.
+Les 4 compteurs de la rue Broca étaient comptés dans deux IRIS, car le nom de la rue ne suffit pas à les départager. Leur code postal, lui, le permet : `Val de Grace 1` est dans le 5e arrondissement (75005), `Croulebarbe 7` dans le 13e (75013), et les 4 compteurs sont en 75005.
 
-1. **Enrichissement :** ajouter à `IRIS` les colonnes `Num_Debut` et `Num_Fin` pour les rues rattachées à plusieurs IRIS, à partir d'un référentiel officiel.
-2. **Jointure :** rattacher chaque compteur par la rue et par son numéro `N`. Les rues sans plage gardent leur seul IRIS.
+1. **Référentiel :** le code postal de chaque IRIS de Paris (arrondissement du quartier, information publique) est rangé dans `dags/data/IRIS_Code_Postal.csv`.
+2. **Vérification :** pour chaque IRIS, les compteurs de ses rues à un seul IRIS doivent avoir ce code postal ; une contradiction arrête le DAG.
+3. **Rattachement :** une rue à plusieurs IRIS est rattachée par la rue **et** le code postal du compteur ; une rue à un seul IRIS garde son IRIS. L'ETL applique la même règle dans ses prétraitements (voir la section Prétraitements).
+4. **Écriture des IRIS :** un même IRIS écrit de deux façons (`AGUADO`, `Aguado`) n'en garde qu'une.
 
-   ```sql
-   JOIN IRIS i
-       ON LOWER(TRIM(c.Nom_Rue)) = LOWER(TRIM(i.ID_Rue))
-      AND i.ID_Ville = 'Paris'
-      AND CAST(c.N AS INT) BETWEEN COALESCE(i.Num_Debut, 0)
-                               AND COALESCE(i.Num_Fin, 99999)
-   ```
+La rue Broca reste rattachée à deux IRIS dans `IRIS`, ce qui est normal : elle traverse vraiment les deux. La mesure « rues à un seul IRIS » reste donc à 91,67 %.
 
-3. **Contrôle :** relancer l'ETL et le DAG. Aucun compteur ne doit plus correspondre à plus d'un IRIS.
+**Mise en œuvre :** le DAG `amelioration_heterogeneite` applique ces points avec la conversion d'échelle : copie de `IRIS` avec une seule écriture par IRIS, référentiel vérifié puis publié dans `dags/data/ameliore/` pour le ré-audit, et rattachement de chaque compteur de Broca tracé dans le journal.
 
-Cette amélioration n'est pas mise en œuvre : les plages de numéros doivent venir d'un référentiel externe dont nous ne disposons pas. En attendant, l'ETL compte les compteurs de la rue Broca dans les deux IRIS.
+| Mesure | Avant | Après |
+|---|---|---|
+| Compteurs de Paris à IRIS non ambigu | 69,23 % | 100 % |
+| IRIS écrits de plusieurs façons | 1 (`AGUADO` / `Aguado`) | 0 |
 
 ### 3. Complétude des données
 
@@ -474,15 +499,16 @@ Chaque DAG d'amélioration suit les mêmes étapes : `verifier_sources`, `mesure
 | Complétude de `Adresse`, Évry | 66,67 % | 72,73 % |
 | Identités en double entre Paris et Évry | 6 | 0 |
 | Adresses d'Évry liées à un compteur | 87,5 % | 100 % |
+| Compteurs de Paris à IRIS non ambigu | 69,23 % | 100 % |
 
-Le rapport vaut 1,88 au ré-audit, contre 1,59 dans le bilan de `amelioration_heterogeneite` : les 5 consommations estimées à Évry font baisser sa médiane. La complétude des adresses d'Évry monte grâce à la fusion des doublons (Martin Claire n'a plus de fiche vide), mais 3 adresses restent vides : une adresse ne s'estime pas. Deux mesures restent inchangées, faute d'information dans les données : les rues Voltaire et Pierre et Marie Curie absentes de `IRIS`, et la rue Broca rattachée à deux IRIS. Après fusion, plus personne n'est présent dans les deux villes : la règle de cohérence « même CSP à Paris et à Évry » n'a plus d'objet.
+Le rapport vaut 1,88 au ré-audit, contre 1,59 dans le bilan de `amelioration_heterogeneite` : les 5 consommations estimées à Évry font baisser sa médiane. La complétude des adresses d'Évry monte grâce à la fusion des doublons (Martin Claire n'a plus de fiche vide), mais 3 adresses restent vides : une adresse ne s'estime pas. Une seule mesure reste inchangée, faute d'information : les rues Voltaire et Pierre et Marie Curie, absentes de `IRIS`. La rue Broca reste rattachée à deux IRIS dans `IRIS`, ce qui est un fait, mais ses compteurs ne sont plus ambigus. Après fusion, plus personne n'est présent dans les deux villes : la règle de cohérence « même CSP à Paris et à Évry » n'a plus d'objet.
 
 **Les DAG d'amélioration**, chacun dans son propre fichier :
 
 | DAG | Ce qu'il produit dans `dags/data/ameliore/` |
 |---|---|
 | `amelioration_conformite` | Copies corrigées de `Consommation_Paris`, `Consommation_Evry`, `Population_Paris` et `CSP` (codes 7 et 8), `signalements_conformite.csv` |
-| `amelioration_heterogeneite` | Copie corrigée de `Consommation_Paris` |
+| `amelioration_heterogeneite` | Copies corrigées de `Consommation_Paris` et `IRIS`, référentiel `IRIS_Code_Postal` vérifié |
 | `amelioration_completude` | Copies corrigées de `Consommation_Paris`, `Consommation_Evry` et `CSP` (valeurs estimées), `a_transmettre_completude.csv`, `transparence_moyennes_iris.csv` |
 | `amelioration_coherence` | Copie corrigée de `Population_Evry`, `signalements_coherence.csv` |
 | `amelioration_doublons` | Copies dédoublonnées de `Population_Paris` et `Population_Evry`, `paires_a_valider_doublons.csv`, `journal_reconciliation.csv` |
@@ -508,9 +534,14 @@ Le tableau de bord affiche les métriques produites par les DAG, sans les recalc
 | `mesure_coherence` | `coherence/audit_coherence.csv` |
 | `amelioration_*` | `amelioration/bilan_<dimension>.csv` |
 
-En haut de la page, le choix « Données auditées » bascule entre l'audit des **sources d'origine** (`audit_results/`) et le ré-audit **après amélioration** (`audit_results_ameliorees/`). Pour les sources, si un fichier d'audit manque, le tableau de bord cherche une copie à la racine du projet. Il indique en bas de page les fichiers lus et leur date, et signale ceux qui manquent. La section « Améliorations : avant / après » réunit les bilans des DAG d'amélioration déjà lancés.
+En haut de la page, le choix « Données affichées » bascule entre deux vues :
 
-![Aperçu du Tableau de Bord DataScale](dashboard/dashboard.png)
+- **Sources d'origine** (`audit_results/`) : l'audit des fichiers fournis, avant toute correction, avec la liste des mesures sous 100 %.
+- **Après amélioration** (`audit_results_ameliorees/`) : le ré-audit des copies corrigées. Chaque tuile indique l'écart avec l'audit des sources, et un trait gris marque sur chaque barre la valeur d'avant. La page liste ce qui reste sous 100 %, puis le tableau « Améliorations : avant / après », un onglet par dimension, qui réunit les bilans des DAG d'amélioration.
+
+Chaque section rappelle en une phrase ce que mesure sa métrique. Pour les sources, si un fichier d'audit manque, le tableau de bord cherche une copie à la racine du projet. Il indique en bas de page les fichiers lus et leur date, et signale ceux qui manquent.
+
+![Aperçu du tableau de bord, vue « Après amélioration »](dashboard/dashboard.png)
 
 Pour le lancer depuis la racine du projet :
 

@@ -103,6 +103,11 @@ def lire(spark, vue, chemin):
         nouveau = ancien.replace("﻿", "").strip()
         if nouveau != ancien:
             df = df.withColumnRenamed(ancien, nouveau)
+    # Copie laissée par une version précédente (ex. colonne Code_Postal_Origine) :
+    # on ne garde que les colonnes de la source, dans son ordre.
+    if os.path.dirname(os.path.abspath(chemin)) == os.path.abspath(AMELIORE_DIR):
+        source = entete(chemin_source(os.path.splitext(os.path.basename(chemin))[0]))
+        df = df.select(*[c for c in source if c in df.columns])
     df.createOrReplaceTempView(vue)
 
 

@@ -5,7 +5,8 @@ Chaque source passe par trois couches de vues SQL :
   1. <Source>_Brut : le CSV lu tel quel, tout en texte ;
   2. <Source>      : typage (virgule decimale) et cles de jointure, sans changer les valeurs ;
   3. <Source>_Prep : pretraitements decrits dans le README (unite de Paris, CSP de Paris,
-                     ecriture des IRIS), pour que le mapping produise les bonnes tables cibles.
+                     ecriture des IRIS, rattachement des rues a plusieurs IRIS par le code
+                     postal), pour que le mapping produise les bonnes tables cibles.
 Les fichiers sources ne sont jamais modifies : les DAG de mesure continuent de les auditer bruts.
 """
 from datetime import datetime
@@ -34,6 +35,9 @@ FICHIERS = {
     # Referentiel du projet : libelles de CSP de Paris -> codes (partage avec la coherence
     # et l'amelioration de la conformite).
     "correspondance": ("Correspondance_CSP.csv",),
+    # Referentiel du projet : code postal de chaque IRIS de Paris (arrondissement du quartier),
+    # pour rattacher les compteurs d'une rue qui traverse plusieurs IRIS (rue Broca).
+    "iris_cp": ("IRIS_Code_Postal.csv",),
 }
 COLONNES = {
     "conso_paris": ("ID_Adr", "N", "Nom_Rue", "Code_Postal", "NB_KW_Jour"),
@@ -43,10 +47,11 @@ COLONNES = {
     "iris": ("ID_Rue", "ID_Ville", "ID_IRIS"),
     "csp": ("ID_CSP", "Salair_Moyen"),
     "correspondance": ("Libelle", "ID_CSP"),
+    "iris_cp": ("ID_IRIS", "Code_Postal"),
 }
 SOURCES = {
-    "paris": ("conso_paris", "iris"),
-    "evry": ("conso_evry", "iris"),
+    "paris": ("conso_paris", "iris_cp", "iris"),
+    "evry": ("conso_evry", "iris_cp", "iris"),
     "csp": ("correspondance", "pop_paris", "conso_paris", "pop_evry", "conso_evry", "csp"),
 }
 CIBLES = {
@@ -62,6 +67,7 @@ VUES = {
     "iris": "IRIS",
     "csp": "CSP",
     "correspondance": "Correspondance_CSP",
+    "iris_cp": "IRIS_Code_Postal",
 }
 
 
@@ -96,6 +102,7 @@ PREPARATIONS = {
         SELECT ID_CSP, CAST(REPLACE(Salair_Moyen, ',', '.') AS DOUBLE) AS Salair_Moyen
         FROM CSP_Brut""",
     "correspondance": "SELECT TRIM(Libelle) AS Libelle, TRIM(ID_CSP) AS ID_CSP FROM Correspondance_CSP_Brut",
+    "iris_cp": "SELECT TRIM(ID_IRIS) AS ID_IRIS, TRIM(Code_Postal) AS Code_Postal FROM IRIS_Code_Postal_Brut",
 }
 
 # Couche 3 : pretraitements, memes regles que la section Pretraitements du README.
@@ -117,11 +124,18 @@ PRETRAITEMENTS = {
         FROM Population_Paris p
         JOIN Correspondance_CSP t ON LOWER(TRIM(p.CSP)) = LOWER(t.Libelle)"""],
     # Un meme IRIS ecrit AGUADO et Aguado : on garde une seule ecriture par IRIS.
+    # On ajoute aussi, pour chaque ligne, le nombre d'IRIS de la rue et le code postal
+    # de l'IRIS : ils servent a rattacher les compteurs d'une rue a plusieurs IRIS.
     "iris": ["""
         CREATE OR REPLACE TEMP VIEW IRIS_Prep AS
-        SELECT ID_Rue, ID_Ville,
-               MAX(TRIM(ID_IRIS)) OVER (PARTITION BY LOWER(TRIM(ID_IRIS))) AS ID_IRIS
-        FROM IRIS"""],
+        SELECT i.ID_Rue, i.ID_Ville,
+               MAX(TRIM(i.ID_IRIS)) OVER (PARTITION BY LOWER(TRIM(i.ID_IRIS))) AS ID_IRIS,
+               n.Nb_IRIS, r.Code_Postal AS Code_Postal_IRIS
+        FROM IRIS i
+        JOIN (SELECT LOWER(TRIM(ID_Rue)) AS Rue, ID_Ville, COUNT(DISTINCT LOWER(TRIM(ID_IRIS))) AS Nb_IRIS
+              FROM IRIS GROUP BY LOWER(TRIM(ID_Rue)), ID_Ville) n
+          ON LOWER(TRIM(i.ID_Rue)) = n.Rue AND i.ID_Ville = n.ID_Ville
+        LEFT JOIN IRIS_Code_Postal r ON LOWER(TRIM(i.ID_IRIS)) = LOWER(r.ID_IRIS)"""],
 }
 
 # Mapping : memes jointures que le SQL du README, sur les vues pretraitees.
@@ -134,6 +148,10 @@ REQUETES = {
         JOIN IRIS_Prep i
             ON LOWER(TRIM(c.Nom_Rue)) = LOWER(TRIM(i.ID_Rue))
            AND i.ID_Ville = 'Paris'
+           -- Rue a plusieurs IRIS (Broca) : l'IRIS dont le code postal est celui du compteur.
+           -- Les 5 premiers caracteres du code suffisent ("750050" -> "75005").
+           AND (i.Nb_IRIS = 1
+                OR LEFT(TRIM(c.Code_Postal), 5) = i.Code_Postal_IRIS)
         GROUP BY i.ID_IRIS""",
     "evry": """
         SELECT
