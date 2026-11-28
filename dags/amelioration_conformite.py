@@ -1,16 +1,3 @@
-"""DAG d'amélioration : conformité (codes postaux et CSP).
-
-1. Codes postaux : une valeur qui n'a pas 5 chiffres est remplacée par le code
-   déjà utilisé pour la même rue dans la même table, s'il est unique.
-   Sinon (91000a, seule ligne de sa rue), elle est signalée et laissée telle quelle.
-2. CSP de Paris : les libellés sont traduits en codes avec Correspondance_CSP.csv.
-   Un libellé sans code (Etudiant, Retraitée) est signalé et laissé tel quel.
-
-Les sources de data/ ne sont jamais modifiées : les corrections vont dans des
-copies (data/ameliore/), avec la valeur d'origine dans <Colonne>_Origine.
-Chaque correction est tracée dans data/ameliore/journal_corrections.csv, et le
-bilan avant/après est lu par le tableau de bord.
-"""
 from datetime import datetime
 import csv
 import os
@@ -26,41 +13,63 @@ SIGNALEMENTS = os.path.join(AMELIORE_DIR, "signalements_conformite.csv")
 BILAN = os.path.join(DATA_DIR, "output", "audit_results", "amelioration", "bilan_conformite.csv")
 
 DIMENSION = "Conformité"
+CONSOMMATIONS = ("Consommation_Paris", "Consommation_Evry")
+COLONNES_UTILES = {
+    "Consommation_Paris": {"ID_Adr", "Nom_Rue", "Code_Postal"},
+    "Consommation_Evry": {"ID_Adr", "Nom_Rue", "Code_Postal"},
+    "Population_Paris": {"ID_Personne", "CSP"},
+    "CSP": {"ID_CSP", "Desc", "Salair_Moyen", "Salaire_Min", "Salaire_Max"},
+    "Correspondance_CSP": {"Libelle", "ID_CSP"},
+}
 FORMAT_CP = "'^[0-9][0-9][0-9][0-9][0-9]$'"  # 5 chiffres (sans accolades, à cause de .format).
+CHIFFRES_CP = "SUBSTRING(REGEXP_REPLACE(TRIM(t.Code_Postal), '[^0-9]', ''), 1, 5)"
 
-# Code valide unique par rue, puis remplacement des codes invalides.
 CODES_POSTAUX = f"""
-    WITH Codes_Rue AS (
-        SELECT UPPER(TRIM(Nom_Rue)) AS rue,
-               MIN(TRIM(Code_Postal_Origine)) AS code,
-               COUNT(DISTINCT TRIM(Code_Postal_Origine)) AS nb_codes
-        FROM {{table}}
-        WHERE TRIM(Code_Postal_Origine) RLIKE {FORMAT_CP}
+    WITH Codes_Valides AS (
+        SELECT DISTINCT TRIM(Code_Postal) AS code FROM {{table}} WHERE TRIM(Code_Postal) RLIKE {FORMAT_CP}
+    ),
+    Codes_Rue AS (
+        SELECT UPPER(TRIM(Nom_Rue)) AS rue, MIN(TRIM(Code_Postal)) AS code,
+               COUNT(DISTINCT TRIM(Code_Postal)) AS nb_codes
+        FROM {{table}} WHERE TRIM(Code_Postal) RLIKE {FORMAT_CP}
         GROUP BY UPPER(TRIM(Nom_Rue))
-    )
+    ),
+    Code_Ville AS (SELECT MIN(code) AS code, COUNT(*) AS nb_codes FROM Codes_Valides)
     SELECT t.*,
-           CASE WHEN TRIM(t.Code_Postal_Origine) RLIKE {FORMAT_CP} THEN t.Code_Postal_Origine
+           CASE WHEN TRIM(t.Code_Postal) RLIKE {FORMAT_CP} THEN t.Code_Postal
+                WHEN k.code IS NOT NULL THEN k.code
                 WHEN r.nb_codes = 1 THEN r.code
-                ELSE t.Code_Postal_Origine END AS Nouvelle_Valeur
+                WHEN v.nb_codes = 1 THEN v.code
+                ELSE t.Code_Postal END AS Nouvelle_Valeur,
+           CASE WHEN k.code IS NOT NULL THEN 'Faute de frappe : chiffres du code, code connu de la table'
+                WHEN r.nb_codes = 1 THEN 'Code unique de la même rue'
+                ELSE 'Code unique de la ville' END AS Regle
     FROM {{table}} t
-    LEFT JOIN Codes_Rue r ON UPPER(TRIM(t.Nom_Rue)) = r.rue"""
+    LEFT JOIN Codes_Valides k ON {CHIFFRES_CP} = k.code
+    LEFT JOIN Codes_Rue r ON UPPER(TRIM(t.Nom_Rue)) = r.rue
+    CROSS JOIN Code_Ville v"""
 
-# Libellé de Paris -> code ; sans correspondance, la valeur d'origine est gardée.
-CSP_PARIS = """
-    SELECT t.*, COALESCE(c.ID_CSP, t.CSP_Origine) AS Nouvelle_Valeur
+# Codes INSEE ajoutés au référentiel CSP : (code, intitulé, libellés de Paris sans accents).
+EXTENSION_INSEE = [
+    ("7", "Retraités", ("retraite", "retraitee", "retraites", "retraitees")),
+    ("8", "Autres personnes sans activité professionnelle", ("etudiant", "etudiante", "etudiants")),
+]
+SANS_ACCENT = "TRANSLATE(LOWER(TRIM({c})), 'àâäáçéèêëîïíôöóùûüúÿ', 'aaaaceeeeiiiooouuuuy')"
+
+# Libellé de Paris -> code (correspondance, puis extension INSEE) ; un code reste un code.
+CSP_PARIS = f"""
+    SELECT t.*, COALESCE(c.ID_CSP, e.ID_CSP, t.CSP) AS Nouvelle_Valeur
     FROM Population_Paris t
-    LEFT JOIN Correspondance_CSP c ON LOWER(TRIM(t.CSP_Origine)) = LOWER(TRIM(c.Libelle))"""
+    LEFT JOIN Correspondance_CSP c ON LOWER(TRIM(t.CSP)) = LOWER(TRIM(c.Libelle))
+    LEFT JOIN Extension_INSEE e ON {SANS_ACCENT.format(c='t.CSP')} = e.libelle"""
 
 TAUX_CP = f"""
     SELECT ROUND(100 * AVG(CASE WHEN TRIM(Code_Postal) RLIKE {FORMAT_CP} THEN 1 ELSE 0 END), 2) AS taux
     FROM {{table}}"""
 TAUX_CSP = """
     SELECT ROUND(100 * AVG(CASE WHEN r.code IS NOT NULL THEN 1 ELSE 0 END), 2) AS taux
-    FROM {table} p
+    FROM Population_Paris p
     LEFT JOIN (SELECT DISTINCT TRIM(ID_CSP) AS code FROM CSP) r ON TRIM(p.CSP) = r.code"""
-HORS_REFERENTIEL = """
-    SELECT p.ID_Personne, p.CSP FROM Population_Paris p
-    LEFT ANTI JOIN CSP r ON TRIM(p.CSP) = TRIM(r.ID_CSP)"""
 
 JOURNAL_COLONNES = ["Dimension", "Table", "Identifiant", "Colonne",
                     "Valeur_Origine", "Nouvelle_Valeur", "Regle"]
@@ -68,10 +77,19 @@ JOURNAL_COLONNES = ["Dimension", "Table", "Identifiant", "Colonne",
 
 # --- Lecture et écriture des fichiers -----------------------------------------
 
+def chemin_source(table):
+    return os.path.join(DATA_DIR, f"{table}.csv")
+
+
 def chemin_courant(table):
     """Copie corrigée si une amélioration l'a déjà produite, sinon la source."""
     copie = os.path.join(AMELIORE_DIR, f"{table}.csv")
-    return copie if os.path.isfile(copie) else os.path.join(DATA_DIR, f"{table}.csv")
+    return copie if os.path.isfile(copie) else chemin_source(table)
+
+
+def entete(chemin):
+    with open(chemin, encoding="utf-8-sig", newline="") as fichier:
+        return [c.strip() for c in next(csv.reader(fichier, delimiter=";"), [])]
 
 
 def lire(spark, vue, chemin):
@@ -82,6 +100,11 @@ def lire(spark, vue, chemin):
         nouveau = ancien.replace("﻿", "").strip()
         if nouveau != ancien:
             df = df.withColumnRenamed(ancien, nouveau)
+    # Copie laissée par une version précédente (ex. colonne Code_Postal_Origine) :
+    # on ne garde que les colonnes de la source, dans son ordre.
+    if os.path.dirname(os.path.abspath(chemin)) == os.path.abspath(AMELIORE_DIR):
+        source = entete(chemin_source(os.path.splitext(os.path.basename(chemin))[0]))
+        df = df.select(*[c for c in source if c in df.columns])
     df.createOrReplaceTempView(vue)
 
 
@@ -96,105 +119,183 @@ def ecrire_csv(chemin, colonnes, lignes, separateur=";"):
     os.replace(temporaire, chemin)
 
 
-def corriger_colonne(spark, table, colonne, requete):
-    """Remplace <colonne> par la Nouvelle_Valeur de <requete>, en gardant <colonne>_Origine.
-
-    On repart toujours de <colonne>_Origine : relancer le DAG ne corrige pas deux fois.
-    """
-    colonnes = spark.table(table).columns
-    if f"{colonne}_Origine" not in colonnes:
-        spark.sql(f"SELECT *, {colonne} AS {colonne}_Origine FROM {table}").createOrReplaceTempView(table)
-        colonnes = colonnes + [f"{colonne}_Origine"]
-    spark.sql(requete).selectExpr(*[
-        f"Nouvelle_Valeur AS `{c}`" if c == colonne else f"`{c}`" for c in colonnes
-    ]).createOrReplaceTempView(table)
+def dans_ordre(table, colonnes, lignes):
+    """Remet les lignes dans l'ordre du fichier lu (Spark ne garantit pas l'ordre)."""
+    identifiant = colonnes[0]  # ID_Adr, ID_Personne ou ID_CSP : première colonne des sources.
+    with open(chemin_courant(table), encoding="utf-8-sig", newline="") as fichier:
+        ordre = {l[identifiant]: i for i, l in enumerate(csv.DictReader(fichier, delimiter=";"))}
+    return sorted(lignes, key=lambda l: ordre.get(l[0], len(ordre)))
 
 
-def ecrire_copie(spark, table):
-    df = spark.table(table)
-    ecrire_csv(os.path.join(AMELIORE_DIR, f"{table}.csv"), df.columns,
-               [["" if v is None else v for v in l] for l in df.collect()])
+def session(nom):
+    return SparkSession.builder.appName(nom).master("local[2]").getOrCreate()
 
 
-def corrections(spark, table, colonne, identifiant, regle):
-    """Lignes du journal : valeurs différentes de la valeur d'origine."""
-    return [[table, l["id"], colonne, l["avant"], l["apres"], regle] for l in spark.sql(f"""
-        SELECT {identifiant} AS id, {colonne}_Origine AS avant, {colonne} AS apres
-        FROM {table} WHERE NOT ({colonne} <=> {colonne}_Origine)""").collect()]
+def vue_en_lignes(spark, vue):
+    df = spark.table(vue)
+    return [df.columns, dans_ordre(vue, df.columns, [["" if v is None else v for v in l] for l in df.collect()])]
 
 
-def taux(spark, requete, table):
-    return float(spark.sql(requete.format(table=table)).first()["taux"])
+def mesurer(chemin):
+    """Taux de conformité des codes postaux et des CSP de Paris, pour une version des tables."""
+    spark = session("DQ_Conformite_Mesure")
+    try:
+        taux = {}
+        for table in CONSOMMATIONS:
+            lire(spark, table, chemin(table))
+            taux[table] = float(spark.sql(TAUX_CP.format(table=table)).first()["taux"])
+        lire(spark, "CSP", chemin("CSP"))
+        lire(spark, "Population_Paris", chemin("Population_Paris"))
+        taux["Population_Paris"] = float(spark.sql(TAUX_CSP).first()["taux"])
+        return taux
+    finally:
+        spark.stop()
 
 
 # --- Tâches -------------------------------------------------------------------
 
-def corriger_codes_postaux():
-    journal, bilan, signalements = [], [], []
-    spark = SparkSession.builder.appName("DQ_Amelioration_Conformite_CP").master("local[2]").getOrCreate()
+def verifier_sources():
+    """Les sources existent et contiennent les colonnes utilisées."""
+    for table, colonnes in COLONNES_UTILES.items():
+        if not os.path.isfile(chemin_source(table)):
+            raise FileNotFoundError(chemin_source(table))
+        manquantes = colonnes - set(entete(chemin_source(table)))
+        if manquantes:
+            raise ValueError(f"Colonnes absentes de {table} : {manquantes}")
+
+
+def mesurer_avant():
+    return mesurer(chemin_source)
+
+
+def corriger():
+    """Codes postaux, référentiel CSP étendu et CSP de Paris traduites."""
+    copies, journal, signalements, ajouts = {}, [], [], {}
+    spark = session("DQ_Conformite_Correction")
     try:
-        for table in ("Consommation_Paris", "Consommation_Evry"):
-            lire(spark, "Avant", os.path.join(DATA_DIR, f"{table}.csv"))
-            avant = taux(spark, TAUX_CP, "Avant")
+        # 1. Codes postaux.
+        for table in CONSOMMATIONS:
             lire(spark, table, chemin_courant(table))
-            corriger_colonne(spark, table, "Code_Postal", CODES_POSTAUX.format(table=table))
-            journal += corrections(spark, table, "Code_Postal", "ID_Adr",
-                                   "Code valide déjà utilisé pour la même rue")
-            signalements += [[table, l["ID_Adr"], "Code_Postal", l["Code_Postal"],
-                              "Aucun code de référence pour cette rue : à valider"]
-                             for l in spark.sql(f"SELECT ID_Adr, Code_Postal FROM {table} "
-                                                f"WHERE NOT TRIM(Code_Postal) RLIKE {FORMAT_CP}").collect()]
-            bilan.append(["Conformité de Code_Postal (%)", table, avant, taux(spark, TAUX_CP, table), 100.0])
-            ecrire_copie(spark, table)
-    finally:
-        spark.stop()
-    return {"journal": journal, "bilan": bilan, "signalements": signalements}
+            colonnes = spark.table(table).columns
+            spark.sql(CODES_POSTAUX.format(table=table)).createOrReplaceTempView("Corrections")
+            journal += [[table, l["ID_Adr"], "Code_Postal", l["Code_Postal"], l["Nouvelle_Valeur"], l["Regle"]]
+                        for l in spark.sql("SELECT * FROM Corrections "
+                                           "WHERE NOT (Code_Postal <=> Nouvelle_Valeur)").collect()]
+            signalements += [[table, l["ID_Adr"], "Code_Postal", l["Nouvelle_Valeur"],
+                              "Aucun code de référence : à valider"]
+                             for l in spark.sql(f"SELECT * FROM Corrections "
+                                                f"WHERE NOT TRIM(Nouvelle_Valeur) RLIKE {FORMAT_CP}").collect()]
+            # Même schéma que la source : Code_Postal remplacé, aucune colonne ajoutée.
+            spark.table("Corrections").selectExpr(*[
+                "Nouvelle_Valeur AS Code_Postal" if c == "Code_Postal" else f"`{c}`" for c in colonnes
+            ]).createOrReplaceTempView(table)
+            copies[table] = vue_en_lignes(spark, table)
 
+        # 2. Référentiel CSP : codes INSEE 7 et 8 ajoutés s'ils manquent.
+        lire(spark, "CSP", chemin_courant("CSP"))
+        colonnes = spark.table("CSP").columns
+        presents = {l["code"] for l in spark.sql("SELECT TRIM(ID_CSP) AS code FROM CSP").collect()}
+        ajouts["CSP"] = 0
+        for code, intitule, _ in EXTENSION_INSEE:
+            if code in presents:
+                continue
+            valeurs = {"ID_CSP": code, "Desc": intitule}
+            ligne = ", ".join(f"'{valeurs[c]}' AS `{c}`" if c in valeurs else f"CAST(NULL AS STRING) AS `{c}`"
+                              for c in colonnes)
+            spark.sql(f"SELECT * FROM CSP UNION ALL SELECT {ligne}").createOrReplaceTempView("CSP")
+            journal.append(["CSP", code, "ID_CSP", "", code, f"Code INSEE ajouté : {intitule}"])
+            ajouts["CSP"] += 1
+        # Remplacer aussi les anciens libellés de salaire par de vrais NULL.
+        colonnes_salaires = ("Salair_Moyen", "Salaire_Min", "Salaire_Max")
+        for c in colonnes_salaires:
+            for l in spark.sql(f"""
+                SELECT ID_CSP, `{c}` AS Valeur_Origine FROM CSP
+                WHERE TRIM(ID_CSP) IN ('7', '8')
+                  AND LOWER(TRIM(`{c}`)) = 'non applicable'
+            """).collect():
+                journal.append(["CSP", l["ID_CSP"], c, l["Valeur_Origine"], None,
+                                "Salaire remplacé par NULL"])
 
-def corriger_csp_paris():
-    spark = SparkSession.builder.appName("DQ_Amelioration_Conformite_CSP").master("local[2]").getOrCreate()
-    try:
-        lire(spark, "CSP", os.path.join(DATA_DIR, "CSP.csv"))
-        lire(spark, "Correspondance_CSP", os.path.join(DATA_DIR, "Correspondance_CSP.csv"))
-        lire(spark, "Avant", os.path.join(DATA_DIR, "Population_Paris.csv"))
-        avant = taux(spark, TAUX_CSP, "Avant")
+        spark.table("CSP").selectExpr(*[
+            f"CASE WHEN TRIM(ID_CSP) IN ('7', '8') "
+            f"AND LOWER(TRIM(`{c}`)) = 'non applicable' "
+            f"THEN CAST(NULL AS STRING) ELSE `{c}` END AS `{c}`"
+            if c in colonnes_salaires else f"`{c}`"
+            for c in colonnes
+        ]).createOrReplaceTempView("CSP")
+        copies["CSP"] = vue_en_lignes(spark, "CSP")
+
+        # 3. CSP de Paris traduites en codes.
+        spark.createDataFrame([(libelle, code) for code, _, libelles in EXTENSION_INSEE for libelle in libelles],
+                              "libelle string, ID_CSP string").createOrReplaceTempView("Extension_INSEE")
+        lire(spark, "Correspondance_CSP", chemin_source("Correspondance_CSP"))
         lire(spark, "Population_Paris", chemin_courant("Population_Paris"))
-        corriger_colonne(spark, "Population_Paris", "CSP", CSP_PARIS)
-        journal = corrections(spark, "Population_Paris", "CSP", "ID_Personne",
-                              "Libellé traduit par Correspondance_CSP")
-        signalements = [["Population_Paris", l["ID_Personne"], "CSP", l["CSP"],
-                         "Libellé absent du référentiel CSP : à valider"]
-                        for l in spark.sql(HORS_REFERENTIEL).collect()]
-        apres = taux(spark, TAUX_CSP, "Population_Paris")
-        ecrire_copie(spark, "Population_Paris")
+        colonnes = spark.table("Population_Paris").columns
+        spark.sql(CSP_PARIS).createOrReplaceTempView("Corrections")
+        journal += [["Population_Paris", l["ID_Personne"], "CSP", l["CSP"], l["Nouvelle_Valeur"],
+                     "Libellé traduit (Correspondance_CSP, puis codes INSEE 7 et 8)"]
+                    for l in spark.sql("SELECT * FROM Corrections WHERE NOT (CSP <=> Nouvelle_Valeur)").collect()]
+        spark.table("Corrections").selectExpr(*[
+            "Nouvelle_Valeur AS CSP" if c == "CSP" else f"`{c}`" for c in colonnes
+        ]).createOrReplaceTempView("Population_Paris")
+        signalements += [["Population_Paris", l["ID_Personne"], "CSP", l["CSP"],
+                          "Libellé absent du référentiel CSP : à valider"]
+                         for l in spark.sql("SELECT p.ID_Personne, p.CSP FROM Population_Paris p "
+                                            "LEFT ANTI JOIN CSP r ON TRIM(p.CSP) = TRIM(r.ID_CSP)").collect()]
+        copies["Population_Paris"] = vue_en_lignes(spark, "Population_Paris")
     finally:
         spark.stop()
-    return {"journal": journal, "signalements": signalements,
-            "bilan": [["Conformité de CSP (%)", "Population_Paris", avant, apres, 100.0]]}
+    return {"copies": copies, "journal": journal, "signalements": signalements, "ajouts": ajouts}
 
 
-def ecrire_resultats(**context):
-    """Journal, signalements et bilan, écrits par une seule tâche."""
-    ti = context["ti"]
-    resultats = [ti.xcom_pull(task_ids="corriger_codes_postaux"),
-                 ti.xcom_pull(task_ids="corriger_csp_paris")]
+def controler_schema(**context):
+    """Chaque copie garde exactement les colonnes de sa source, et ses lignes (+ codes ajoutés)."""
+    resultat = context["ti"].xcom_pull(task_ids="corriger")
+    for table, (colonnes, lignes) in resultat["copies"].items():
+        source = entete(chemin_source(table))
+        if colonnes != source:
+            raise ValueError(f"Schéma modifié pour {table} : {colonnes} au lieu de {source}")
+        with open(chemin_courant(table), encoding="utf-8-sig") as fichier:
+            attendu = sum(1 for l in fichier if l.strip()) - 1 + resultat["ajouts"].get(table, 0)
+        if len(lignes) != attendu:
+            raise ValueError(f"{table} : {len(lignes)} lignes au lieu de {attendu}")
+    print(f"Schéma conforme : {list(resultat['copies'])}")
 
-    # Journal commun aux améliorations : on remplace seulement les lignes de cette dimension.
-    gardees = []
+
+def ecrire_copies(**context):
+    for table, (colonnes, lignes) in context["ti"].xcom_pull(task_ids="corriger")["copies"].items():
+        ecrire_csv(os.path.join(AMELIORE_DIR, f"{table}.csv"), colonnes, lignes)
+        print(f"Copie écrite : {table} ({len(lignes)} lignes)")
+
+
+def journaliser(**context):
+    """Journal commun (ajout sans doublon) et liste des valeurs à valider."""
+    resultat = context["ti"].xcom_pull(task_ids="corriger")
+    existantes = []
     if os.path.isfile(JOURNAL):
         with open(JOURNAL, encoding="utf-8", newline="") as fichier:
-            gardees = [l for l in list(csv.reader(fichier, delimiter=";"))[1:] if l and l[0] != DIMENSION]
-    ecrire_csv(JOURNAL, JOURNAL_COLONNES,
-               gardees + [[DIMENSION] + e for r in resultats for e in r["journal"]])
+            existantes = [l for l in list(csv.reader(fichier, delimiter=";"))[1:] if l]
+    deja = {tuple(l) for l in existantes}
+    nouvelles = [[DIMENSION] + ["" if v is None else str(v) for v in e] for e in resultat["journal"]]
+    ecrire_csv(JOURNAL, JOURNAL_COLONNES, existantes + [l for l in nouvelles if tuple(l) not in deja])
+    ecrire_csv(SIGNALEMENTS, ["Table", "Identifiant", "Colonne", "Valeur", "Motif"], resultat["signalements"])
+    print(f"{len(nouvelles)} correction(s), {len(resultat['signalements'])} valeur(s) à valider")
 
-    ecrire_csv(SIGNALEMENTS, ["Table", "Identifiant", "Colonne", "Valeur", "Motif"],
-               [s for r in resultats for s in r["signalements"]])
 
-    # Bilan : même format (séparateur virgule) que les CSV d'audit.
+def mesurer_apres():
+    return mesurer(chemin_courant)
+
+
+def ecrire_bilan(**context):
+    """Bilan avant/après, même format (séparateur virgule) que les CSV d'audit."""
+    avant = context["ti"].xcom_pull(task_ids="mesurer_avant")
+    apres = context["ti"].xcom_pull(task_ids="mesurer_apres")
+    mesures = {"Consommation_Paris": "Conformité de Code_Postal (%)",
+               "Consommation_Evry": "Conformité de Code_Postal (%)",
+               "Population_Paris": "Conformité de CSP (%)"}
     ecrire_csv(BILAN, ["Dimension", "Mesure", "Table", "Avant", "Apres", "Objectif", "Atteint"],
-               [[DIMENSION, mesure, table, avant, apres, f"{objectif:g}",
-                 "Oui" if apres >= objectif else "Non"]
-                for r in resultats for mesure, table, avant, apres, objectif in r["bilan"]],
+               [[DIMENSION, mesure, table, avant[table], apres[table], "100",
+                 "Oui" if apres[table] >= 100 else "Non"] for table, mesure in mesures.items()],
                separateur=",")
     print(f"Bilan écrit : {BILAN}")
 
@@ -205,11 +306,11 @@ with DAG(
     schedule_interval=None,
     catchup=False,
     max_active_runs=1,
-    max_active_tasks=1,  # Les tâches écrivent dans data/ameliore/ : l'une après l'autre.
     tags=["datascale", "amelioration", "conformite"],
-    description="Codes postaux corrigés par rue, CSP de Paris traduites en codes",
+    description="Codes postaux corrigés (fautes de frappe, rue, ville), CSP traduites, référentiel étendu",
 ) as dag:
-    codes = PythonOperator(task_id="corriger_codes_postaux", python_callable=corriger_codes_postaux)
-    csp = PythonOperator(task_id="corriger_csp_paris", python_callable=corriger_csp_paris)
-    resultats = PythonOperator(task_id="ecrire_resultats", python_callable=ecrire_resultats)
-    codes >> csp >> resultats
+    etapes = [PythonOperator(task_id=f.__name__, python_callable=f) for f in (
+        verifier_sources, mesurer_avant, corriger, controler_schema,
+        ecrire_copies, journaliser, mesurer_apres, ecrire_bilan)]
+    for amont, aval in zip(etapes, etapes[1:]):
+        amont >> aval
