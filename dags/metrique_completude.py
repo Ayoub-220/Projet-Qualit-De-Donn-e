@@ -13,14 +13,31 @@ from contextlib import contextmanager
 from datetime import datetime
 
 from airflow import DAG
-from airflow.operators.python import PythonOperator
+from airflow.operators.python import PythonOperator, get_current_context
 from airflow.utils.task_group import TaskGroup
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 
 DATA_DIR = "/opt/airflow/dags/data"
-OUTPUT_DIR = os.path.join(DATA_DIR, "output", "audit_results", "completude")
-SORTIE = os.path.join(OUTPUT_DIR, "audit_completude.csv")
+
+
+def donnees_ameliorees():
+    """Vrai quand le DAG est lancé avec {"donnees": "ameliorees"} : ré-audit après amélioration."""
+    return get_current_context()["params"].get("donnees") == "ameliorees"
+
+
+def chemin_donnees(nom_fichier):
+    """Fichier audité : la copie améliorée si on ré-audite et qu'elle existe, sinon la source."""
+    if donnees_ameliorees():
+        copie = os.path.join(DATA_DIR, "ameliore", nom_fichier)
+        if os.path.isfile(copie):
+            return copie
+    return os.path.join(DATA_DIR, nom_fichier)
+
+
+def dossier_resultats():
+    racine = "audit_results_ameliorees" if donnees_ameliorees() else "audit_results"
+    return os.path.join(DATA_DIR, "output", racine, "completude")
 
 # Les premiers noms correspondent aux CSV transmis avec le nouvel ETL.
 # Les noms alternatifs permettent d'utiliser l'ancien jeu S1/S2/S3.
@@ -62,7 +79,7 @@ def fichier_source(source):
     """Choisir le meme fichier que le nouvel ETL (priorite aux noms sans S1/S2)."""
     noms = SOURCES[source]["fichiers"]
     for nom in noms:
-        chemin = os.path.join(DATA_DIR, nom)
+        chemin = chemin_donnees(nom)
         if os.path.isfile(chemin):
             return chemin
     raise FileNotFoundError(
@@ -190,12 +207,14 @@ def exporter_metriques(**context):
         if not isinstance(resultat, list):
             raise ValueError(f"Resultat indisponible pour {source}")
         lignes.extend(resultat)
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-    with open(SORTIE, "w", newline="", encoding="utf-8") as fichier:
+    dossier = dossier_resultats()
+    sortie = os.path.join(dossier, "audit_completude.csv")
+    os.makedirs(dossier, exist_ok=True)
+    with open(sortie, "w", newline="", encoding="utf-8") as fichier:
         writer = csv.DictWriter(fichier, fieldnames=COLONNES_EXPORT)
         writer.writeheader()
         writer.writerows(lignes)
-    print(f"[Completude] {len(lignes)} metriques exportees vers {SORTIE}")
+    print(f"[Completude] {len(lignes)} metriques exportees vers {sortie}")
 
 
 with DAG(
@@ -205,6 +224,8 @@ with DAG(
     catchup=False,
     max_active_runs=1,
     max_active_tasks=2,
+    # "sources" : audit des données d'origine ; "ameliorees" : ré-audit des copies améliorées.
+    params={"donnees": "sources"},
     tags=["datascale", "qualite", "completude"],
     description="Completude brute des sources utilisees par les mappings ETL",
 ) as dag:
