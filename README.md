@@ -293,7 +293,7 @@ Une valeur est corrigée automatiquement quand la règle ne laisse aucun doute, 
 
    Sans référence fiable, la valeur est signalée.
 2. **CSP de Paris :** traduire les libellés en codes avec la table `Correspondance_CSP` (`dags/data/Correspondance_CSP.csv`). L'ETL applique la même traduction dans ses prétraitements (voir la section Prétraitements).
-3. **Libellés sans code :** `Etudiant` et `Retraitée` n'ont aucune catégorie dans le référentiel, qui ne couvre que les actifs (codes 1 à 6). On l'étend avec les codes de la nomenclature INSEE : 7 (Retraités) et 8 (Autres personnes sans activité professionnelle, dont les étudiants). Leur salaire vaut « Non applicable » : ces personnes n'ont pas de salaire professionnel, ce n'est pas une valeur manquante.
+3. **Libellés sans code :** `Etudiant` et `Retraitée` n'ont aucune catégorie dans le référentiel, qui ne couvre que les actifs (codes 1 à 6). On l'étend avec les codes de la nomenclature INSEE : 7 (Retraités) et 8 (Autres personnes sans activité professionnelle, dont les étudiants). Leurs salaires (`Salair_Moyen`, `Salaire_Min`, `Salaire_Max`) restent vides : aucune source ne les donne, et on préfère une valeur manquante visible à une valeur inventée. La complétude du salaire le signale donc (voir la complétude).
 4. **Prévention :** refuser à l'entrée tout code postal qui ne compte pas 5 chiffres et toute CSP absente du référentiel.
 
 **Mise en œuvre :** le DAG `amelioration_conformite` applique les points 1 à 3 et liste dans `signalements_conformite.csv` les valeurs sans référence fiable ; avec nos données, il n'en reste aucune.
@@ -394,8 +394,10 @@ La rue Broca reste rattachée à deux IRIS dans `IRIS`, ce qui est normal : elle
 | Mesure | Avant | Après |
 |---|---|---|
 | Complétude de `NB_KW_Jour`, Évry | 58,33 % | 100 % |
-| Complétude de `Salair_Moyen` | 83,33 % | 100 % |
+| Complétude de `Salair_Moyen` | 83,33 % (5 sur 6) | 75 % (6 sur 8) |
 | Complétude de `Adresse`, Évry | 66,67 % | 66,67 % (non estimable, en alerte ; 72,73 % après fusion des doublons) |
+
+La complétude du salaire baisse alors que la CSP 6 est estimée : la conformité a ajouté les CSP 7 (Retraités) et 8 (Autres sans activité) sans salaire connu. Ces 2 valeurs vides sont volontaires et restent en alerte, plutôt que d'inventer un salaire.
 
 Le DAG écrit aussi `a_transmettre_completude.csv`, qui liste les 6 valeurs estimées à faire confirmer et les 4 adresses à demander à la source, et `transparence_moyennes_iris.csv`, qui donne pour chaque IRIS le nombre de compteurs mesurés, estimés et manquants.
 
@@ -496,7 +498,7 @@ Chaque DAG d'amélioration suit les mêmes étapes : `verifier_sources`, `mesure
 | Conformité de `CSP`, Paris | 0 % | 100 % |
 | Même échelle Paris / Évry | Non (rapport 1 590) | Oui (rapport 1,88) |
 | Complétude de `NB_KW_Jour`, Évry | 58,33 % | 100 % |
-| Complétude de `Salair_Moyen` | 83,33 % | 100 % |
+| Complétude de `Salair_Moyen` | 83,33 % | 75 % (CSP 7 et 8 sans salaire connu) |
 | Complétude de `Adresse`, Évry | 66,67 % | 72,73 % |
 | Identités en double entre Paris et Évry | 6 | 0 |
 | Adresses d'Évry liées à un compteur | 87,5 % | 100 % |

@@ -373,7 +373,7 @@ def afficher_restes(lignes, doublons, ameliorees):
         st.markdown("\n".join(restes))
         if ameliorees:
             st.caption("Ce qui reste demande une information absente des données (adresses, IRIS "
-                       "de certaines rues) ou n'est pas un défaut (une rue qui traverse deux IRIS) : "
+                       "de certaines rues, salaires des CSP 7 et 8) ou n'est pas un défaut (une rue qui traverse deux IRIS) : "
                        "voir le README.")
     else:
         st.success("Toutes les mesures sont à 100 %.")
