@@ -233,7 +233,7 @@ Chaque mesure suit le même cycle :
 3. **Corriger** avec le DAG `amelioration_<dimension>` quand la règle est sûre, dans une copie des sources (`dags/data/ameliore/`), sans jamais modifier les fichiers d'origine. Sinon, signaler la valeur ou demander la correction à la source.
 4. **Tracer** chaque correction dans `dags/data/ameliore/journal_corrections.csv` : table, ligne, valeur d'origine, nouvelle valeur et règle appliquée.
 5. **Prévenir** le retour de l'erreur par un contrôle en entrée du pipeline.
-6. **Mesurer à nouveau** : chaque DAG d'amélioration compare sa métrique avant et après correction, et écrit ce bilan pour le tableau de bord.
+6. **Mesurer à nouveau** : relancer les audits sur les données améliorées (ré-audit), et comparer au premier audit. Chaque DAG d'amélioration écrit aussi son propre bilan avant/après.
 
 Une valeur n'est corrigée automatiquement que si la règle ne laisse aucun doute. Dans les autres cas, elle est signalée pour validation par le responsable des données.
 
@@ -380,7 +380,14 @@ Il peut s'agir de doublons, d'homonymes ou de personnes ayant déménagé. Le co
 4. **Élimination :** pour un doublon confirmé, garder un seul enregistrement de référence et conserver le lien vers les identifiants d'origine.
 5. **Prévention :** rejouer ce contrôle à chaque nouveau chargement, et ajouter un identifiant de personne commun aux deux sources si c'est possible.
 
-**Mise en œuvre :** le DAG `amelioration_doublons` applique les points 1 et 2 et écrit les paires dans `paires_a_valider_doublons.csv`, sans aucune fusion automatique. Les paires candidates passent de 0 à 6 : les six identités présentes à Paris et à Évry, toutes avec la même CSP. Les rues, même normalisées, ne donnent aucune paire. Les points 3 et 4 (validation, puis élimination) restent manuels : aucune paire n'est encore validée.
+**Mise en œuvre :** le DAG `amelioration_doublons` applique les points 1 à 4, sans aucune fusion automatique.
+
+1. Il détecte les paires après normalisation, entre Paris et Évry, et les écrit dans `paires_a_valider_doublons.csv` : 6 paires, les six identités présentes dans les deux villes, toutes avec la même CSP. Les rues, même normalisées, ne donnent aucune paire.
+2. La validation est humaine : on remplit la colonne `Decision` (`Confirme`, `Rejete` ou `À valider`) et, en cas de valeurs contradictoires, la colonne `Reference` (le tuple à privilégier, par exemple `Population_Paris|5`), puis on relance le DAG. Une décision n'est conservée que si les données de la paire n'ont pas changé.
+3. Les paires confirmées sont réconciliées dans `Population_dedoublonnee.csv` : un seul tuple par personne, qui garde les valeurs les plus complètes et la liste des identifiants d'origine. Un groupe dont une valeur est en conflit sans référence est bloqué, pas fusionné.
+4. Chaque fusion ou blocage est tracé dans `journal_reconciliation.csv`.
+
+Sans décision, les 24 personnes restent 24. Par exemple, en confirmant Martin Claire (adresse absente à Évry) et Bernard Sophie (référence : Paris), la population passe à 22 ; Dubois Karim, confirmé sans référence alors que ses adresses diffèrent, reste bloqué.
 
 ### 5. Cohérence des données
 
@@ -417,22 +424,36 @@ Les adresses sont comparées comme dans l'ETL, sans tenir compte de la casse, de
 
 Cette amélioration n'est pas mise en œuvre : les deux corrections demandent une information que seule la source peut fournir.
 
-## Mise en œuvre des améliorations
+## Processus qualité : ETL, audit, amélioration, ré-audit
 
-Un DAG d'amélioration par dimension, chacun dans son propre fichier :
+Le DAG `pipeline_qualite` lance tout le processus en un clic. Chaque étape attend la fin de la précédente et s'arrête si un DAG échoue :
+
+| Étape | DAG lancés | Données lues | Résultats |
+|---|---|---|---|
+| 1. ETL | `etl_consommation_villes` | Sources d'origine | Tables cibles dans `output/` |
+| 2. Audit | Les 5 DAG d'audit | Sources d'origine | `output/audit_results/` |
+| 3. Amélioration | `amelioration_conformite`, puis `_heterogeneite`, `_completude` et `_doublons` | Sources, puis copies corrigées | `dags/data/ameliore/`, bilans |
+| 4. Ré-audit | Les 5 mêmes DAG d'audit, avec `{"donnees": "ameliorees"}` | Copies corrigées si elles existent, sinon sources | `output/audit_results_ameliorees/` |
+
+Chaque DAG reste lançable seul. Un audit lancé sans configuration audite les sources ; avec la configuration `{"donnees": "ameliorees"}`, il réaudite les données améliorées.
+
+**Résultat du ré-audit :** la conformité des codes postaux passe à 100 % à Paris et 91,67 % à Évry, celle des CSP de Paris à 83,33 %, et les deux villes sont à la même échelle (rapport : 1,59). La complétude, les doublons et la cohérence ne changent pas : aucune valeur n'est inventée, et les corrections qui restent attendent la source ou une validation humaine.
+
+**Les DAG d'amélioration**, chacun dans son propre fichier :
 
 | DAG | Ce qu'il produit dans `dags/data/ameliore/` |
 |---|---|
 | `amelioration_conformite` | Copies corrigées de `Consommation_Paris`, `Consommation_Evry` et `Population_Paris`, `signalements_conformite.csv` |
 | `amelioration_heterogeneite` | Copie corrigée de `Consommation_Paris` |
 | `amelioration_completude` | `a_transmettre_completude.csv`, `transparence_moyennes_iris.csv` |
-| `amelioration_doublons` | `paires_a_valider_doublons.csv` |
+| `amelioration_doublons` | `paires_a_valider_doublons.csv`, `Population_dedoublonnee.csv`, `journal_reconciliation.csv` |
 
 - **Sources intactes :** les fichiers de `dags/data/` ne sont jamais modifiés. Chaque correction garde la valeur d'origine dans une colonne `<Colonne>_Origine` et repart toujours de cette valeur, si bien que relancer un DAG ne corrige jamais deux fois.
-- **Copie partagée :** un DAG lit la copie corrigée d'une table si elle existe, sinon la source. Les DAG d'amélioration se lancent donc l'un après l'autre : conformité, hétérogénéité, complétude, puis doublons.
-- **Traçabilité :** chaque correction est ajoutée à `journal_corrections.csv`.
+- **Copie partagée :** un DAG lit la copie corrigée d'une table si elle existe, sinon la source. Les DAG d'amélioration se lancent donc l'un après l'autre, dans l'ordre ci-dessus.
+- **Traçabilité :** chaque correction de conformité et d'hétérogénéité est ajoutée à `journal_corrections.csv`, chaque fusion de doublons à `journal_reconciliation.csv`.
 - **Bilan :** chaque DAG écrit `dags/data/output/audit_results/amelioration/bilan_<dimension>.csv` (mesure avant, après, objectif, atteint ou non), affiché par le tableau de bord.
-- **Indépendance de l'ETL et des audits :** l'ETL et les DAG `metrique_*` lisent toujours les sources d'origine, jamais les copies corrigées. Les tables cibles sont justes grâce aux prétraitements de l'ETL. L'« après » de chaque amélioration vient de son bilan, pas d'une nouvelle exécution des audits.
+- **ETL :** il lit les sources d'origine. Ses tables cibles sont justes grâce à ses prétraitements, qui appliquent les mêmes règles que `amelioration_conformite` (CSP) et `amelioration_heterogeneite` (unité).
+- **Doublons et ré-audit :** l'audit des doublons compare les personnes à l'intérieur de chaque table. La population dédoublonnée, qui réunit Paris et Évry, n'entre donc pas dans son ré-audit.
 
 ## Tableau de bord
 
@@ -447,7 +468,7 @@ Le tableau de bord affiche les métriques produites par les DAG, sans les recalc
 | `mesure_coherence` | `coherence/audit_coherence.csv` |
 | `amelioration_*` | `amelioration/bilan_<dimension>.csv` |
 
-Si un fichier d'audit n'y figure pas, le tableau de bord cherche une copie à la racine du projet. Il indique en bas de page les fichiers lus et leur date, et signale ceux qui manquent. La section « Améliorations : avant / après » réunit les bilans des DAG d'amélioration déjà lancés.
+En haut de la page, le choix « Données auditées » bascule entre l'audit des **sources d'origine** (`audit_results/`) et le ré-audit **après amélioration** (`audit_results_ameliorees/`). Pour les sources, si un fichier d'audit manque, le tableau de bord cherche une copie à la racine du projet. Il indique en bas de page les fichiers lus et leur date, et signale ceux qui manquent. La section « Améliorations : avant / après » réunit les bilans des DAG d'amélioration déjà lancés.
 
 ![Aperçu du Tableau de Bord DataScale](dashboard/dashboard.png)
 
