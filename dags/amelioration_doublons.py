@@ -1,10 +1,24 @@
-"""Détection, validation humaine et réconciliation des doublons DataScale.
+"""Détection, validation et réconciliation des doublons.
 
-Premier lancement : ouvrir ameliore/paires_a_valider_doublons.csv.
-Modifier Decision (Confirme / Rejete / À valider). Pour un conflit de valeurs,
-indiquer Reference = Table|Identifiant du tuple à privilégier, puis relancer.
-Les décisions sont conservées seulement si les données de la paire sont inchangées.
-Les sources restent intactes. Les rues sont signalées, jamais fusionnées ici.
+Validation automatique : une paire d'identités au nom identique (similarité 1,0) et à
+la même CSP est confirmée. Les données ne contiennent aucune date : impossible de savoir
+quelle adresse est la plus récente. La référence est donc le tuple le plus complet ;
+à égalité, le choix est arbitraire et documenté : Évry, ce qui conserve à chaque ville
+le plus de fiches complètes.
+
+Validation humaine : dans ameliore/paires_a_valider_doublons.csv, modifier Decision
+(Confirme / Rejete / À valider) et, pour un conflit de valeurs, Reference =
+Table|Identifiant du tuple à privilégier, puis relancer. Une décision humaine remplace
+la décision automatique ; elle est conservée seulement si les données de la paire sont
+inchangées. Les sources restent intactes. Les rues sont signalées, jamais fusionnées ici.
+
+Réconciliation : les copies data/ameliore/Population_Paris.csv et Population_Evry.csv
+gardent exactement le schéma des sources. Un groupe fusionné n'y garde que son tuple de
+référence, complété des valeurs réconciliées ; les autres tuples du groupe sont retirés.
+Chaque fusion est tracée dans data/ameliore/journal_reconciliation.csv.
+
+Étapes : verifier_sources -> detecter_paires -> valider_doublons -> reconcilier_tuples
+         -> controler_schema -> ecrire_copies -> journaliser -> ecrire_bilan
 """
 from datetime import datetime
 import csv
@@ -21,7 +35,6 @@ from pyspark.sql import SparkSession
 DATA_DIR = '/opt/airflow/dags/data'
 AMELIORE_DIR = os.path.join(DATA_DIR, 'ameliore')
 PAIRES = os.path.join(AMELIORE_DIR, 'paires_a_valider_doublons.csv')
-POPULATION = os.path.join(AMELIORE_DIR, 'Population_dedoublonnee.csv')
 JOURNAL = os.path.join(AMELIORE_DIR, 'journal_reconciliation.csv')
 BILAN = os.path.join(DATA_DIR, 'output', 'audit_results', 'amelioration', 'bilan_doublons.csv')
 SEUIL = 0.85
@@ -32,7 +45,6 @@ VOIES = [('R','RUE'), ('BD','BOULEVARD'), ('BLD','BOULEVARD'), ('AV','AVENUE'),
 COLONNES_PAIRES = ['Type','Table_1','Identifiant_1','Valeur_1','Table_2','Identifiant_2',
                    'Valeur_2','Similarite','Meme_CSP','Adresse_1','Adresse_2','Decision',
                    'Reference','CSP_1','CSP_2','Empreinte']
-COLONNES_POP = ['ID_Personne','Nom','Prénom','Adresse','CSP','Identifiants_sources']
 COLONNES_JOURNAL = ['Groupe','Statut','Motif','ID_Personne_final','Reference','Sources']
 
 
@@ -144,6 +156,14 @@ def cle_paire(p):
     return tuple(p[c] for c in ('Type','Table_1','Identifiant_1','Valeur_1','Table_2','Identifiant_2','Valeur_2'))
 
 
+def reference_auto(p, personnes):
+    """Tuple le plus complet de la paire ; à égalité, Évry (choix arbitraire, sans date)."""
+    candidats = [(p['Table_1'], p['Identifiant_1']), (p['Table_2'], p['Identifiant_2'])]
+    def rang(k):
+        return (-sum(bool(v) for v in personnes[k].values()), k[0] != 'Population_Evry', k)
+    return '|'.join(min(candidats, key=rang))
+
+
 def decision(v):
     v = cle_texte(v)
     if v in ('CONFIRME','CONFIRMEE'): return 'Confirme'
@@ -202,20 +222,37 @@ def detecter_paires():
         spark.stop()
     if manifeste() != sources:
         raise RuntimeError('Les sources ont changé pendant la détection : relancer le DAG.')
+    automatiques = 0
     for p in paires:
         for c in COLONNES_PAIRES:
             p.setdefault(c, '')
         p['Empreinte'] = p['Empreinte'] or empreinte(cle_paire(p))
         ancien = anciens.get(cle_paire(p), {})
-        if ancien.get('Empreinte') == p['Empreinte']:
+        regle_auto = p['Type'] == 'Identité' and p['Meme_CSP'] == 'Oui' and float(p['Similarite']) >= 1.0
+        if ancien.get('Empreinte') == p['Empreinte'] and decision(ancien.get('Decision')) != 'À valider':
+            # Décision déjà prise (humaine ou automatique) sur des données inchangées.
             p['Decision'] = decision(ancien.get('Decision'))
             p['Reference'] = texte(ancien.get('Reference'))
+        elif regle_auto:
+            # Même nom et même CSP : confirmée automatiquement, référence = tuple le plus complet.
+            p['Decision'] = 'Confirme'
+            p['Reference'] = reference_auto(p, personnes)
         else:
             p['Decision'] = 'À valider'
+        if regle_auto and p['Decision'] == 'Confirme' and p['Reference'] == reference_auto(p, personnes):
+            automatiques += 1
+    # Paires déjà fusionnées lors d'un lancement précédent (une des deux personnes n'est plus
+    # dans les copies) : conservées telles quelles, pour ne perdre aucune décision.
+    actuelles = {cle_paire(p) for p in paires}
+    for cle, ancien in anciens.items():
+        a, b = (ancien['Table_1'], ancien['Identifiant_1']), (ancien['Table_2'], ancien['Identifiant_2'])
+        if cle not in actuelles and ancien.get('Type') == 'Identité' and (a not in personnes or b not in personnes):
+            paires.append({c: ancien.get(c, '') for c in COLONNES_PAIRES})
     paires.sort(key=cle_paire)
     ecrire_csv(PAIRES, COLONNES_PAIRES, paires)
     print(f'{len(paires)} paires candidates ; audit initial : {avant}')
-    return {'avant': avant, 'apres': len(paires), 'meme_csp': sum(p['Meme_CSP']=='Oui' for p in paires), 'sources': sources}
+    return {'avant': avant, 'apres': len(paires), 'meme_csp': sum(p['Meme_CSP']=='Oui' for p in paires),
+            'automatiques': automatiques, 'sources': sources}
 
 
 def valider_doublons(**context):
@@ -228,7 +265,9 @@ def valider_doublons(**context):
         p['Decision'] = decision(p['Decision'])
         if p['Type'] == 'Identité':
             a,b = (p['Table_1'],p['Identifiant_1']), (p['Table_2'],p['Identifiant_2'])
-            if a not in personnes or b not in personnes or p['Empreinte'] != empreinte([personnes[a],personnes[b]]):
+            if a not in personnes or b not in personnes:
+                continue  # Paire déjà fusionnée lors d'un lancement précédent.
+            if p['Empreinte'] != empreinte([personnes[a],personnes[b]]):
                 raise ValueError('Paire obsolète ou modifiée : relancer la détection.')
             if p['Reference'] and p['Reference'] not in ('|'.join(a),'|'.join(b)):
                 raise ValueError('Reference doit désigner un des deux tuples de la paire.')
@@ -248,6 +287,7 @@ def reconcilier(personnes, paires):
     for p in paires:
         if p['Type'] != 'Identité': continue
         a,b = (p['Table_1'],p['Identifiant_1']), (p['Table_2'],p['Identifiant_2'])
+        if a not in personnes or b not in personnes: continue  # Déjà fusionnée.
         liens.append((a,b,p))
         if p['Decision'] == 'Confirme':
             parent[racine(b)] = racine(a)
@@ -258,15 +298,17 @@ def reconcilier(personnes, paires):
                  confirmees=sum(p['Decision']=='Confirme' for _,_,p in liens), confirmees_traitees=0,
                  rejetees=sum(p['Decision']=='Rejete' for _,_,p in liens),
                  en_attente=sum(p['Decision']=='À valider' for _,_,p in liens))
-    def exporter(membres, valeurs):
+    def exporter(membres, valeurs, garde):
+        # garde : tuple conservé dans sa table d'origine ; les autres membres sont retirés.
         sources = ['|'.join(k) for k in sorted(membres)]
         uid = 'U_' + empreinte(sources)[:24]
-        sortie.append(dict(ID_Personne=uid, **valeurs, Identifiants_sources=json.dumps(sources, ensure_ascii=False)))
+        sortie.append(dict(ID_Personne=uid, **valeurs, Identifiants_sources=json.dumps(sources, ensure_ascii=False),
+                           Garde='|'.join(garde), Fusion=len(membres) > 1))
         return uid
     for membres in sorted(groupes.values(), key=lambda g: sorted(g)):
         membres = sorted(membres)
         if len(membres)==1:
-            exporter(membres, personnes[membres[0]])
+            exporter(membres, personnes[membres[0]], membres[0])
             continue
         ensemble = set(membres)
         internes = [p for a,b,p in liens if a in ensemble and b in ensemble]
@@ -294,10 +336,10 @@ def reconcilier(personnes, paires):
         groupe = 'G_' + empreinte(sources)[:24]
         if motif:
             stats['groupes_bloques'] += 1
-            for k in membres: exporter([k], personnes[k])
+            for k in membres: exporter([k], personnes[k], k)
             journal.append(dict(Groupe=groupe, Statut='Bloqué', Motif=motif, ID_Personne_final='', Reference=ref, Sources=sources))
         else:
-            uid = exporter(membres, valeurs)
+            uid = exporter(membres, valeurs, pref)
             stats['groupes_fusionnes'] += 1
             stats['confirmees_traitees'] += len(confirmes)
             journal.append(dict(Groupe=groupe, Statut='Fusionné', Motif='Paires confirmées ; valeurs complémentaires et arbitrage explicite des conflits',
@@ -321,17 +363,90 @@ def reconcilier_tuples(**context):
     return dict(population=sortie,journal=journal,stats=stats)
 
 
-def exporter_population_dedoublonnee(**context):
+def verifier_sources():
+    """Les sources de population et la correspondance CSP existent, avec leurs colonnes."""
+    for table in POP_TABLES + ('Correspondance_CSP',):
+        chemin = chemin_brut(table)
+        if not os.path.isfile(chemin):
+            raise FileNotFoundError(chemin)
+    for table in POP_TABLES:
+        colonnes = set(lire_csv(chemin_courant(table))[0].keys()) if lire_csv(chemin_courant(table)) else set()
+        manquantes = {'ID_Personne', 'Nom', 'Prénom', 'Adresse', 'CSP'} - colonnes
+        if manquantes:
+            raise ValueError(f'Colonnes absentes de {table} : {manquantes}')
+
+
+def entete_brut(chemin):
+    """En-tête exact du fichier (ordre et noms des colonnes de la source)."""
+    with open(chemin, encoding='utf-8-sig', newline='') as f:
+        entete = f.readline()
+    sep = ';' if entete.count(';') > entete.count(',') else ','
+    return [c.strip() for c in next(csv.reader([entete], delimiter=sep))]
+
+
+def construire_copies(population):
+    """Copies de Population_Paris et Population_Evry sans les doublons fusionnés.
+
+    Même schéma que les sources : chaque table garde ses colonnes ; un groupe fusionné
+    ne garde que son tuple de référence, complété des valeurs réconciliées.
+    """
+    gardes = {r['Garde']: r for r in population}
+    copies = {}
+    for table in POP_TABLES:
+        colonnes = entete_brut(chemin_courant(table))
+        lignes = []
+        for r in lire_csv(chemin_courant(table)):
+            ligne = gardes.get(f"{table}|{texte(r['ID_Personne'])}")
+            if ligne is None:
+                continue  # Tuple fusionné dans un autre : retiré de sa table.
+            if ligne['Fusion']:
+                r = dict(r, **{c: ligne[c] for c in ('Nom', 'Prénom', 'Adresse', 'CSP')})
+            lignes.append([r.get(c, r.get('Prénom') if c == 'Prenom' else '') or '' for c in colonnes])
+        copies[table] = [colonnes, lignes]
+    return copies
+
+
+def controler_schema(**context):
+    """Même colonnes que les sources ; lignes = lignes lues - tuples éliminés."""
     r = context['ti'].xcom_pull(task_ids='reconcilier_tuples')
-    ecrire_csv(POPULATION,COLONNES_POP,r['population'])
-    ecrire_csv(JOURNAL,COLONNES_JOURNAL,r['journal'])
-    print(f"Population : {r['stats']['tuples_avant']} -> {r['stats']['tuples_apres']} tuples")
-    return r['stats']
+    copies = construire_copies(r['population'])
+    total = 0
+    for table, (colonnes, lignes) in copies.items():
+        if colonnes != entete_brut(chemin_brut(table)):
+            raise ValueError(f'Schéma modifié pour {table} : {colonnes}')
+        total += len(lignes)
+    if total != r['stats']['tuples_apres']:
+        raise ValueError(f"{total} tuples écrits au lieu de {r['stats']['tuples_apres']}")
+    print(f"Schéma conforme ; population : {r['stats']['tuples_avant']} -> {total} tuples")
+
+
+def ecrire_copies(**context):
+    r = context['ti'].xcom_pull(task_ids='reconcilier_tuples')
+    for table, (colonnes, lignes) in construire_copies(r['population']).items():
+        os.makedirs(AMELIORE_DIR, exist_ok=True)
+        chemin = os.path.join(AMELIORE_DIR, table + '.csv')
+        with open(chemin + '.tmp', 'w', encoding='utf-8', newline='') as f:
+            ecriture = csv.writer(f, delimiter=';')
+            ecriture.writerow(colonnes)
+            ecriture.writerows(lignes)
+        os.replace(chemin + '.tmp', chemin)
+        print(f'Copie écrite : {table} ({len(lignes)} lignes)')
+
+
+def journaliser(**context):
+    r = context['ti'].xcom_pull(task_ids='reconcilier_tuples')
+    # Ajout sans doublon : une relance sur des copies déjà dédoublonnées garde l'historique.
+    anciens = lire_csv(JOURNAL) if os.path.isfile(JOURNAL) else []
+    vus = {json.dumps(l, sort_keys=True, ensure_ascii=False) for l in anciens}
+    nouveaux = [l for l in r['journal'] if json.dumps({c: str(l.get(c, '')) for c in COLONNES_JOURNAL},
+                                                    sort_keys=True, ensure_ascii=False) not in vus]
+    ecrire_csv(JOURNAL, COLONNES_JOURNAL, anciens + nouveaux)
+    print(f"{len(r['journal'])} groupe(s) journalisé(s)")
 
 
 def ecrire_bilan(**context):
     d = context['ti'].xcom_pull(task_ids='detecter_paires')
-    r = context['ti'].xcom_pull(task_ids='exporter_population_dedoublonnee')
+    r = context['ti'].xcom_pull(task_ids='reconcilier_tuples')['stats']
     restantes = r['confirmees'] - r['confirmees_traitees']
     lignes = []
     def ajouter(m,a,b,obj='',ok='',table='Population_Paris;Population_Evry'):
@@ -345,7 +460,7 @@ def ecrire_bilan(**context):
     ajouter('Paires identités rejetées','',r['rejetees'])
     ajouter('Groupes fusionnés après validation',0,r['groupes_fusionnes'])
     ajouter('Groupes bloqués','',r['groupes_bloques'],'0','Oui' if not r['groupes_bloques'] else 'Non')
-    ajouter('Fusions automatiques sans validation',0,0,'0','Oui')
+    ajouter('Paires confirmées automatiquement (même nom, même CSP)',0,d['automatiques'])
     ecrire_csv(BILAN,['Dimension','Mesure','Table','Avant','Apres','Objectif','Atteint'],lignes,',')
     print(f'Bilan écrit : {BILAN}')
 
@@ -353,9 +468,8 @@ def ecrire_bilan(**context):
 with DAG(dag_id='amelioration_doublons',start_date=datetime(2026,11,1),schedule_interval=None,
          catchup=False,max_active_runs=1,tags=['datascale','amelioration','doublons'],
          description='Détection, validation et réconciliation des doublons de population') as dag:
-    detection = PythonOperator(task_id='detecter_paires',python_callable=detecter_paires)
-    validation = PythonOperator(task_id='valider_doublons',python_callable=valider_doublons)
-    reconciliation = PythonOperator(task_id='reconcilier_tuples',python_callable=reconcilier_tuples)
-    export = PythonOperator(task_id='exporter_population_dedoublonnee',python_callable=exporter_population_dedoublonnee)
-    bilan = PythonOperator(task_id='ecrire_bilan',python_callable=ecrire_bilan)
-    detection >> validation >> reconciliation >> export >> bilan
+    etapes = [PythonOperator(task_id=f.__name__, python_callable=f) for f in (
+        verifier_sources, detecter_paires, valider_doublons, reconcilier_tuples,
+        controler_schema, ecrire_copies, journaliser, ecrire_bilan)]
+    for amont, aval in zip(etapes, etapes[1:]):
+        amont >> aval

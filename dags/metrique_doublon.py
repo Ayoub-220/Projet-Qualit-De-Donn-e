@@ -9,14 +9,31 @@ from contextlib import contextmanager
 from datetime import datetime
 
 from airflow import DAG
-from airflow.operators.python import PythonOperator
+from airflow.operators.python import PythonOperator, get_current_context
 from airflow.utils.task_group import TaskGroup
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 
 DATA_DIR = "/opt/airflow/dags/data"
-OUTPUT_DIR = os.path.join(DATA_DIR, "output", "audit_results", "doublons")
-SORTIE = os.path.join(OUTPUT_DIR, "audit_doublons.csv")
+
+
+def donnees_ameliorees():
+    """Vrai quand le DAG est lancé avec {"donnees": "ameliorees"} : ré-audit après amélioration."""
+    return get_current_context()["params"].get("donnees") == "ameliorees"
+
+
+def chemin_donnees(nom_fichier):
+    """Fichier audité : la copie améliorée si on ré-audite et qu'elle existe, sinon la source."""
+    if donnees_ameliorees():
+        copie = os.path.join(DATA_DIR, "ameliore", nom_fichier)
+        if os.path.isfile(copie):
+            return copie
+    return os.path.join(DATA_DIR, nom_fichier)
+
+
+def dossier_resultats():
+    racine = "audit_results_ameliorees" if donnees_ameliorees() else "audit_results"
+    return os.path.join(DATA_DIR, "output", racine, "doublons")
 SEUIL = 0.85  # Similarite STRICTEMENT superieure a 0,85.
 
 # Meme convention de fichiers que l'ETL. On accepte aussi les noms S1/S2.
@@ -65,7 +82,7 @@ REQUETE_PAIRES = """
 
 def chemin_source(source):
     for fichier in SOURCES[source]:
-        chemin = os.path.join(DATA_DIR, fichier)
+        chemin = chemin_donnees(fichier)
         if os.path.isfile(chemin):
             return chemin
     raise FileNotFoundError(
@@ -75,7 +92,7 @@ def chemin_source(source):
 
 def schema_canonique(colonnes):
     """Tolere Prenom/Prénom et un BOM UTF-8 dans les entetes."""
-    mapping = {nom.lstrip("﻿").strip(): nom for nom in colonnes}
+    mapping = {nom.lstrip("").strip(): nom for nom in colonnes}
     resultat = {}
     for canonique in ("Nom", "Prenom", "Adresse", "Nom_Rue", "Code_Postal"):
         alternatives = ("Prenom", "Prénom") if canonique == "Prenom" else (canonique,)
@@ -164,6 +181,39 @@ def valider_mesure(source, **context):
     return ligne
 
 
+# Paris et Evry reunis : toutes les paires de personnes, sans exiger la meme adresse.
+VALEURS_POPULATION = """
+    SELECT 'population' AS bloc, CONCAT_WS(' ', Nom, Prenom) AS valeur
+    FROM Source
+    WHERE Nom IS NOT NULL AND Prenom IS NOT NULL"""
+
+
+def mesurer_population_reunie():
+    """Identites en double entre Paris et Evry, sur la population entiere.
+
+    Audit des sources : Population_Paris + Population_Evry d'origine.
+    Re-audit : leurs copies, dont amelioration_doublons a retire les doublons fusionnes.
+    """
+    with session_spark("DQ_Doublons_Population") as spark:
+        infos = [verifier_source(source) for source in ("Population_Paris", "Population_Evry")]
+        population = None
+        for info in infos:
+            df = lire_source(spark, "Population_Paris", info).select("Nom", "Prenom")
+            population = df if population is None else population.unionByName(df)
+        population.createOrReplaceTempView("Source")
+        mesure = spark.sql(REQUETE_PAIRES.format(valeurs=VALEURS_POPULATION, seuil=SEUIL)).first()
+    return {
+        "type_mesure": "Variations d'Identité",
+        "categorie": "population",
+        "table_auditee": "Population_Paris;Population_Evry",
+        "attributs_audites": "Nom;Prenom",
+        "cle_regroupement": "Aucune (Paris et Évry réunis)",
+        "nb_doublons_detectes": int(mesure["nb_doublons_detectes"]),
+        "nb_paires_testees": int(mesure["nb_paires_testees"]),
+        "seuil_similarite": SEUIL,
+    }
+
+
 def exporter_metriques(**context):
     """Etape finale : seul fichier produit; aucune donnee intermediaire sur disque."""
     lignes = []
@@ -174,12 +224,18 @@ def exporter_metriques(**context):
         if not mesure:
             raise ValueError(f"Mesure non disponible pour {source}")
         lignes.append(mesure)
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-    with open(SORTIE, "w", newline="", encoding="utf-8") as fichier:
+    reunie = context["ti"].xcom_pull(task_ids="mesurer_population_reunie")
+    if not reunie:
+        raise ValueError("Mesure de la population reunie non disponible")
+    lignes.append(reunie)
+    dossier = dossier_resultats()
+    sortie = os.path.join(dossier, "audit_doublons.csv")
+    os.makedirs(dossier, exist_ok=True)
+    with open(sortie, "w", newline="", encoding="utf-8") as fichier:
         writer = csv.DictWriter(fichier, fieldnames=COLONNES_EXPORT)
         writer.writeheader()
         writer.writerows(lignes)
-    print(f"CSV de metriques : {SORTIE} ({len(lignes)} tables)")
+    print(f"CSV de metriques : {sortie} ({len(lignes)} tables)")
 
 
 with DAG(
@@ -189,8 +245,10 @@ with DAG(
     catchup=False,
     max_active_runs=1,
     max_active_tasks=2,
+    # "sources" : audit des données d'origine ; "ameliorees" : ré-audit des copies améliorées.
+    params={"donnees": "sources"},
     tags=["datascale", "qualite", "doublons"],
-    description="Variations de rues et d'identites, mesure par table source",
+    description="Variations de rues et d'identites, par table et sur Paris et Evry reunis",
 ) as dag:
     fins = []
     for source in SOURCES:
@@ -212,6 +270,10 @@ with DAG(
             )
             verification >> calcul >> validation
             fins.append(validation)
+    population = PythonOperator(
+        task_id="mesurer_population_reunie", python_callable=mesurer_population_reunie
+    )
+    fins.append(population)
     export = PythonOperator(
         task_id="exporter_csv_metriques", python_callable=exporter_metriques
     )
