@@ -1,15 +1,13 @@
 """DAG d'amélioration : hétérogénéité des échelles.
 
-Paris est en Wh, Évry en kWh. Ce DAG :
-  1. divise NB_KW_Jour de Paris par 1 000 dans une copie corrigée
-     (data/ameliore/Consommation_Paris.csv), en gardant la valeur d'origine
-     dans NB_KW_Jour_Origine ;
-  2. trace chaque correction dans data/ameliore/journal_corrections.csv ;
-  3. compare le rapport des médianes Paris / Évry avant et après, et écrit le bilan
-     lu par le tableau de bord.
+Paris est en Wh, Évry en kWh. Ce DAG divise NB_KW_Jour de Paris par 1 000 dans la copie
+corrigée data/ameliore/Consommation_Paris.csv, qui garde exactement le schéma de la source.
+La conversion n'a lieu que si les deux villes ne sont pas à la même échelle (rapport des
+médianes > 1 000) : relancer le DAG sur une copie déjà convertie ne divise pas deux fois.
 
-Les sources de data/ ne sont jamais modifiées. Si la copie corrigée existe déjà
-(par exemple après amelioration_conformite), on repart d'elle.
+Étapes : verifier_sources -> mesurer_avant -> corriger -> controler_schema
+         -> ecrire_copies -> journaliser -> mesurer_apres -> ecrire_bilan
+Les sources de data/ ne sont jamais modifiées.
 """
 from datetime import datetime
 import csv
@@ -25,18 +23,19 @@ JOURNAL = os.path.join(AMELIORE_DIR, "journal_corrections.csv")
 BILAN = os.path.join(DATA_DIR, "output", "audit_results", "amelioration", "bilan_heterogeneite.csv")
 
 DIMENSION = "Hétérogénéité"
+TABLES = ("Consommation_Paris", "Consommation_Evry")
 SEUIL_RATIO = 1000.0  # Facteur entre Wh et kWh.
 
 # Texte "19403,56" -> nombre 19403.56.
 NOMBRE = "CAST(REPLACE(TRIM({c}), ',', '.') AS DOUBLE)"
 
-# On repart toujours de la valeur d'origine : relancer le DAG ne divise pas deux fois.
 # DECIMAL évite l'écriture scientifique ; on garde la virgule décimale des sources.
 CONVERSION = f"""
-    SELECT *,
-           REPLACE(CAST(CAST({NOMBRE.format(c='NB_KW_Jour_Origine')} / 1000 AS DECIMAL(20, 9))
-                        AS STRING), '.', ',') AS NB_KW_Jour_Converti
-    FROM Consommation_Paris"""
+    SELECT t.*,
+           CASE WHEN {NOMBRE.format(c='t.NB_KW_Jour')} IS NULL THEN t.NB_KW_Jour
+                ELSE REPLACE(CAST(CAST({NOMBRE.format(c='t.NB_KW_Jour')} / 1000 AS DECIMAL(20, 9))
+                                  AS STRING), '.', ',') END AS Nouvelle_Valeur
+    FROM Consommation_Paris t"""
 
 MEDIANE = """
     SELECT percentile_approx({nombre}, 0.5, 1000000) AS mediane
@@ -47,6 +46,21 @@ JOURNAL_COLONNES = ["Dimension", "Table", "Identifiant", "Colonne",
 
 
 # --- Lecture et écriture des fichiers -----------------------------------------
+
+def chemin_source(table):
+    return os.path.join(DATA_DIR, f"{table}.csv")
+
+
+def chemin_courant(table):
+    """Copie corrigée si une amélioration l'a déjà produite, sinon la source."""
+    copie = os.path.join(AMELIORE_DIR, f"{table}.csv")
+    return copie if os.path.isfile(copie) else chemin_source(table)
+
+
+def entete(chemin):
+    with open(chemin, encoding="utf-8-sig", newline="") as fichier:
+        return [c.strip() for c in next(csv.reader(fichier, delimiter=";"), [])]
+
 
 def lire(spark, vue, chemin):
     """Charge un CSV des sources (séparateur ;) tout en texte, comme vue SQL."""
@@ -70,82 +84,133 @@ def ecrire_csv(chemin, colonnes, lignes, separateur=";"):
     os.replace(temporaire, chemin)
 
 
-def journaliser(entrees):
-    """Remplace les lignes de cette dimension dans le journal commun aux améliorations."""
-    gardees = []
-    if os.path.isfile(JOURNAL):
-        with open(JOURNAL, encoding="utf-8", newline="") as fichier:
-            gardees = [l for l in list(csv.reader(fichier, delimiter=";"))[1:] if l and l[0] != DIMENSION]
-    ecrire_csv(JOURNAL, JOURNAL_COLONNES, gardees + [[DIMENSION] + list(e) for e in entrees])
+def dans_ordre(table, colonnes, lignes):
+    """Remet les lignes dans l'ordre du fichier lu (Spark ne garantit pas l'ordre)."""
+    identifiant = colonnes[0]  # ID_Adr, ID_Personne ou ID_CSP : première colonne des sources.
+    with open(chemin_courant(table), encoding="utf-8-sig", newline="") as fichier:
+        ordre = {l[identifiant]: i for i, l in enumerate(csv.DictReader(fichier, delimiter=";"))}
+    return sorted(lignes, key=lambda l: ordre.get(l[0], len(ordre)))
+
+
+def session(nom):
+    return SparkSession.builder.appName(nom).master("local[2]").getOrCreate()
+
+
+def rapport(spark, paris, evry):
+    """Médiane de Paris / médiane d'Évry."""
+    m = [spark.sql(MEDIANE.format(nombre=NOMBRE.format(c="NB_KW_Jour"), table=t)).first()["mediane"]
+         for t in (paris, evry)]
+    return m[0] / m[1]
 
 
 # --- Tâches -------------------------------------------------------------------
 
-def mediane(spark, table):
-    return spark.sql(MEDIANE.format(nombre=NOMBRE.format(c="NB_KW_Jour"), table=table)).first()["mediane"]
+def verifier_sources():
+    """Les sources existent et contiennent les colonnes utilisées."""
+    for table in TABLES:
+        if not os.path.isfile(chemin_source(table)):
+            raise FileNotFoundError(chemin_source(table))
+        manquantes = {"ID_Adr", "NB_KW_Jour"} - set(entete(chemin_source(table)))
+        if manquantes:
+            raise ValueError(f"Colonnes absentes de {table} : {manquantes}")
 
 
-def rapport(spark, paris, evry):
-    """Plus grande médiane / plus petite : toujours >= 1, quel que soit le sens."""
-    mp, me = mediane(spark, paris), mediane(spark, evry)
-    return max(mp, me) / min(mp, me)
-
-
-def convertir_paris():
-    """Divise la consommation de Paris par 1 000 et mesure le rapport avant/après."""
-    copie_paris = os.path.join(AMELIORE_DIR, "Consommation_Paris.csv")
-    copie_evry = os.path.join(AMELIORE_DIR, "Consommation_Evry.csv")
-    spark = (SparkSession.builder.appName("DQ_Amelioration_Heterogeneite")
-             .master("local[2]").getOrCreate())
+def mesurer_avant():
+    """Rapport des médianes sur les sources d'origine."""
+    spark = session("DQ_Heterogeneite_Avant")
     try:
-        # Avant : les sources d'origine.
-        lire(spark, "Paris_Avant", os.path.join(DATA_DIR, "Consommation_Paris.csv"))
-        lire(spark, "Evry_Avant", os.path.join(DATA_DIR, "Consommation_Evry.csv"))
-        avant = rapport(spark, "Paris_Avant", "Evry_Avant")
-
-        # Version la plus récente : copie corrigée si elle existe, sinon la source.
-        lire(spark, "Consommation_Paris", copie_paris if os.path.isfile(copie_paris)
-             else os.path.join(DATA_DIR, "Consommation_Paris.csv"))
-        lire(spark, "Consommation_Evry", copie_evry if os.path.isfile(copie_evry)
-             else os.path.join(DATA_DIR, "Consommation_Evry.csv"))
-
-        # Première correction : on sauvegarde la valeur d'origine.
-        colonnes = spark.table("Consommation_Paris").columns
-        if "NB_KW_Jour_Origine" not in colonnes:
-            spark.sql("SELECT *, NB_KW_Jour AS NB_KW_Jour_Origine FROM Consommation_Paris") \
-                 .createOrReplaceTempView("Consommation_Paris")
-            colonnes = colonnes + ["NB_KW_Jour_Origine"]
-        # Même ordre de colonnes, NB_KW_Jour remplacé par la valeur convertie.
-        spark.sql(CONVERSION).selectExpr(*[
-            "NB_KW_Jour_Converti AS NB_KW_Jour" if c == "NB_KW_Jour" else f"`{c}`" for c in colonnes
-        ]).createOrReplaceTempView("Consommation_Paris")
-        apres = rapport(spark, "Consommation_Paris", "Consommation_Evry")
-
-        df = spark.table("Consommation_Paris")
-        noms, lignes = df.columns, df.collect()
+        lire(spark, "Paris", chemin_source("Consommation_Paris"))
+        lire(spark, "Evry", chemin_source("Consommation_Evry"))
+        return rapport(spark, "Paris", "Evry")
     finally:
         spark.stop()
 
-    ecrire_csv(copie_paris, noms, [["" if v is None else v for v in l] for l in lignes])
-    journaliser([("Consommation_Paris", l["ID_Adr"], "NB_KW_Jour", l["NB_KW_Jour_Origine"],
-                  l["NB_KW_Jour"], "Wh -> kWh : division par 1 000")
-                 for l in lignes if l["NB_KW_Jour_Origine"] is not None])
-    print(f"Rapport des médianes : {avant:.2f} avant, {apres:.2f} après")
-    return {"avant": avant, "apres": apres}
+
+def corriger():
+    """Conversion de Paris en kWh, seulement si les villes ne sont pas à la même échelle."""
+    spark = session("DQ_Heterogeneite_Correction")
+    try:
+        lire(spark, "Consommation_Paris", chemin_courant("Consommation_Paris"))
+        lire(spark, "Consommation_Evry", chemin_courant("Consommation_Evry"))
+        if rapport(spark, "Consommation_Paris", "Consommation_Evry") <= SEUIL_RATIO:
+            print("Déjà à la même échelle : aucune conversion")
+            return {"copies": {}, "journal": []}
+        colonnes = spark.table("Consommation_Paris").columns
+        spark.table("Consommation_Paris").createOrReplaceTempView("Avant_Conversion")
+        # Même schéma que la source : NB_KW_Jour remplacé, aucune colonne ajoutée.
+        spark.sql(CONVERSION).selectExpr(*[
+            "Nouvelle_Valeur AS NB_KW_Jour" if c == "NB_KW_Jour" else f"`{c}`" for c in colonnes
+        ]).createOrReplaceTempView("Consommation_Paris")
+        journal = [["Consommation_Paris", l["ID_Adr"], "NB_KW_Jour", l["avant"], l["apres"],
+                    "Wh -> kWh : division par 1 000"]
+                   for l in spark.sql("""
+                       SELECT a.ID_Adr, a.NB_KW_Jour AS avant, n.NB_KW_Jour AS apres
+                       FROM Avant_Conversion a JOIN Consommation_Paris n ON a.ID_Adr = n.ID_Adr
+                       WHERE NOT (a.NB_KW_Jour <=> n.NB_KW_Jour)""").collect()]
+        df = spark.table("Consommation_Paris")
+        lignes = [["" if v is None else v for v in l] for l in df.collect()]
+        lignes = dans_ordre("Consommation_Paris", df.columns, lignes)
+        return {"copies": {"Consommation_Paris": [df.columns, lignes]}, "journal": journal}
+    finally:
+        spark.stop()
+
+
+def controler_schema(**context):
+    """Chaque copie garde exactement les colonnes de sa source et son nombre de lignes."""
+    resultat = context["ti"].xcom_pull(task_ids="corriger")
+    for table, (colonnes, lignes) in resultat["copies"].items():
+        source = entete(chemin_source(table))
+        if colonnes != source:
+            raise ValueError(f"Schéma modifié pour {table} : {colonnes} au lieu de {source}")
+        with open(chemin_courant(table), encoding="utf-8-sig") as fichier:  # Copie lue par corriger.
+            attendu = sum(1 for l in fichier if l.strip()) - 1
+        if len(lignes) != attendu:
+            raise ValueError(f"{table} : {len(lignes)} lignes au lieu de {attendu}")
+    print(f"Schéma conforme : {list(resultat['copies']) or 'aucune copie modifiée'}")
+
+
+def ecrire_copies(**context):
+    for table, (colonnes, lignes) in context["ti"].xcom_pull(task_ids="corriger")["copies"].items():
+        ecrire_csv(os.path.join(AMELIORE_DIR, f"{table}.csv"), colonnes, lignes)
+        print(f"Copie écrite : {table} ({len(lignes)} lignes)")
+
+
+def journaliser(**context):
+    """Ajoute les corrections au journal commun, sans doublon (relance sans effet)."""
+    existantes = []
+    if os.path.isfile(JOURNAL):
+        with open(JOURNAL, encoding="utf-8", newline="") as fichier:
+            existantes = [l for l in list(csv.reader(fichier, delimiter=";"))[1:] if l]
+    deja = {tuple(l) for l in existantes}
+    nouvelles = [[DIMENSION] + ["" if v is None else str(v) for v in e]
+                 for e in context["ti"].xcom_pull(task_ids="corriger")["journal"]]
+    ecrire_csv(JOURNAL, JOURNAL_COLONNES, existantes + [l for l in nouvelles if tuple(l) not in deja])
+    print(f"{len(nouvelles)} correction(s) journalisée(s)")
+
+
+def mesurer_apres():
+    """Rapport des médianes sur les copies corrigées."""
+    spark = session("DQ_Heterogeneite_Apres")
+    try:
+        lire(spark, "Paris", chemin_courant("Consommation_Paris"))
+        lire(spark, "Evry", chemin_courant("Consommation_Evry"))
+        return rapport(spark, "Paris", "Evry")
+    finally:
+        spark.stop()
 
 
 def ecrire_bilan(**context):
     """Bilan avant/après, même format (séparateur virgule) que les CSV d'audit."""
-    mesure = context["ti"].xcom_pull(task_ids="convertir_paris")
-    avant, apres = mesure["avant"], mesure["apres"]
-    meme = lambda r: "Oui" if r <= SEUIL_RATIO else "Non"
+    avant = context["ti"].xcom_pull(task_ids="mesurer_avant")
+    apres = context["ti"].xcom_pull(task_ids="mesurer_apres")
+    meme = lambda r: "Oui" if max(r, 1 / r) <= SEUIL_RATIO else "Non"
     tables = "Consommation_Paris;Consommation_Evry"
     ecrire_csv(BILAN, ["Dimension", "Mesure", "Table", "Avant", "Apres", "Objectif", "Atteint"], [
         [DIMENSION, "Rapport des médianes Paris / Évry", tables,
          round(avant, 2), round(apres, 2), f"<= {SEUIL_RATIO:g}", meme(apres)],
         [DIMENSION, "Même échelle Paris / Évry", tables, meme(avant), meme(apres), "Oui", meme(apres)],
     ], separateur=",")
-    print(f"Bilan écrit : {BILAN}")
+    print(f"Rapport des médianes : {avant:.2f} avant, {apres:.2f} après")
 
 
 with DAG(
@@ -157,6 +222,8 @@ with DAG(
     tags=["datascale", "amelioration", "heterogeneite"],
     description="Conversion de Paris en kWh et bilan du rapport des médianes",
 ) as dag:
-    conversion = PythonOperator(task_id="convertir_paris", python_callable=convertir_paris)
-    bilan = PythonOperator(task_id="ecrire_bilan", python_callable=ecrire_bilan)
-    conversion >> bilan
+    etapes = [PythonOperator(task_id=f.__name__, python_callable=f) for f in (
+        verifier_sources, mesurer_avant, corriger, controler_schema,
+        ecrire_copies, journaliser, mesurer_apres, ecrire_bilan)]
+    for amont, aval in zip(etapes, etapes[1:]):
+        amont >> aval

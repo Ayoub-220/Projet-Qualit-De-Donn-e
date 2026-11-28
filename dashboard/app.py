@@ -101,8 +101,13 @@ def pluriel(nb, mot):
 
 
 def graphique_taux(lignes):
-    """Barres horizontales de 0 a 100 %, une par mesure, valeur affichee au bout."""
-    df = lignes.copy()
+    """Barres horizontales de 0 a 100 %, une par mesure, valeur affichee au bout.
+
+    Une mesure sans ligne testee (taux vide, ex. aucune personne dans les deux villes
+    apres dedoublonnage) n'a pas de sens en pourcentage : elle reste dans les donnees
+    detaillees, pas dans le graphique.
+    """
+    df = lignes.dropna(subset=["taux"]).copy()
     df["etat"] = df["taux"].map(lambda t: ETAT_ATTEINT if t >= 100 else ETAT_SOUS)
     df["valeur"] = df["taux"].map(pct)
     y = alt.Y("mesure:N", sort=None, title=None,
@@ -251,7 +256,7 @@ def afficher():
             })
             st.dataframe(vue, hide_index=True, width="stretch")
             st.caption(f"Seuil de similarité : {nombre(doublons['seuil_similarite'].iloc[0])}. "
-                       "Les paires entre Paris et Évry ne sont pas comparées.")
+                       "La dernière ligne compare Paris et Évry réunis, sans exiger la même adresse.")
 
     bilans = charger_bilans()
     gauche, droite = st.columns(2)
